@@ -24,7 +24,7 @@ const FORGEN_SUBCOMMANDS = new Set([
   'config', 'mcp', 'init', 'install', 'maintenance', 'dev',
   'notepad', 'inspect', 'doctor', 'uninstall', 'rule',
   'classify-enforce', 'rule-meta-scan', 'lifecycle-scan',
-  'suppress-rule', 'activate-rule', 'workflows', 'changelog',
+  'suppress-rule', 'activate-rule', 'workflows', 'changelog', 'ui',
   // 메타 명령도 cli.ts 가 처리 (fgx claude spawn 으로는 의미 없음)
   'help', '--help', '-h', '--version', '-V',
 ]);

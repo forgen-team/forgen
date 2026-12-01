@@ -409,6 +409,14 @@ const commands: Command[] = [
     },
   },
   {
+    name: 'ui',
+    description: 'Local rule screen on 127.0.0.1: list, details, turn off/on, add a rule after a preview (forgen ui [--port 4928] [--no-open])',
+    handler: async (args) => {
+      const { handleUi } = await import('./ui/cli.js');
+      await handleUi(args);
+    },
+  },
+  {
     name: 'suppress-rule',
     description: '[alias: rule suppress] Disable a rule by id/prefix. Hard rules refused.',
     handler: async (args) => {
@@ -822,6 +830,7 @@ function printHelp() {
     forgen way export --target <agents-md|claude-rules|skill|system-prompt|gemini|cursor|workflow|json>
                                     [--project k] [--budget n] [--out dir] [--force]  (stdout preview unless --out)
     forgen way import <file.json> [--apply]       Round-trip edits back into rules (preview by default)
+    forgen ui [--port 4928] [--no-open]   Local rule screen (127.0.0.1 only): list, details, turn off/on, add after preview
     forgen way collect-memory [--dir path] [--apply]   Read Claude memory feedback_*.md as rule candidates
     forgen way draft <skill|workflow> "<topic>" [--project k] [--out dir] [--no-llm]
                                     Gather related rules/solutions/corrections and draft a SKILL.md or host-neutral workflow checklist

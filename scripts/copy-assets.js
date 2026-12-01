@@ -21,6 +21,13 @@ mkdirSync(dirname(dst), { recursive: true });
 cpSync(src, dst);
 console.log('[build] Copied dangerous-patterns.json');
 
+// 1-1. forgen ui 정적 파일(html·css). app.js 는 tsc -p tsconfig.ui.json 이 같은 폴더에 만든다.
+const uiSrc = fileURLToPath(new URL('../src/ui/web/', import.meta.url));
+const uiDst = fileURLToPath(new URL('../dist/ui/web/', import.meta.url));
+mkdirSync(uiDst, { recursive: true });
+for (const f of ['index.html', 'app.css']) cpSync(join(uiSrc, f), join(uiDst, f));
+console.log('[build] Copied forgen ui assets');
+
 // 2. assets/claude/commands/*.md → skills/{name}/SKILL.md 생성 (Claude Code 플러그인 표준)
 //
 // Build-time injection: --with-codex 공유 snippet 을 모든 스킬 body 끝에 append.

@@ -50,6 +50,7 @@ export function helpKo(version: string): string {
     forgen way export --target <agents-md|claude-rules|skill|system-prompt|gemini|cursor|workflow|json>
                                     [--project k] [--budget n] [--out dir] [--force]  (--out 없으면 화면에만)
     forgen way import <file.json> [--apply]       고친 내용을 룰로 되돌려 넣기(기본은 미리보기)
+    forgen ui [--port 4928] [--no-open]   내 컴퓨터(127.0.0.1)에만 여는 규칙 화면: 목록·상세·끄기/켜기·미리보기 후 추가
     forgen way collect-memory [--dir path] [--apply]   Claude 메모 feedback_*.md 를 룰 후보로 읽기
     forgen way draft <skill|workflow> "<주제>" [--project k] [--out dir] [--no-llm]
                                     관련 룰·솔루션·교정을 모아 SKILL.md 나 워크플로 체크리스트 초안(격리된 Haiku 호출, --out 없으면 미리보기)

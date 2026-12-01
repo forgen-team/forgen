@@ -1,0 +1,16 @@
+// forgen ui 화면(브라우저) — src/ui/web/*.ts → dist/ui/web/*.js. 노드 코드와 lib(DOM)가 달라 따로 컴파일한다.
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": [],
+    "outDir": "./dist/ui/web",
+    "rootDir": "./src/ui/web",
+    "strict": true,
+    "skipLibCheck": true,
+    "declaration": false
+  },
+  "include": ["src/ui/web/**/*.ts"]
+}

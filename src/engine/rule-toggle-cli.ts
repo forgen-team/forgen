@@ -8,10 +8,12 @@
  *   - prefix-match 지원 (첫 8자만 쳐도 OK).
  *   - multiple match 이면 목록 출력하고 중단.
  *   - hard strength rule 은 cli 로도 suppress 불가 (ADR-002 불변 원칙).
+ *   - 판정은 rule-toggle.ts 순수 함수(decideToggle) — forgen ui 와 같이 쓴다. 출력·종료 코드는 여기서만.
  */
 
 import { loadAllRules, saveRule } from '../store/rule-store.js';
 import { withStatusChange } from '../store/rule-lifecycle.js';
+import { decideToggle, toggleReason } from './rule-toggle.js';
 import type { Rule } from '../store/types.js';
 
 export async function handleSuppressRule(args: string[]): Promise<void> {
@@ -21,34 +23,33 @@ export async function handleSuppressRule(args: string[]): Promise<void> {
     process.exit(2);
   }
 
-  const all = loadAllRules();
-  const matches = all.filter((r) => r.rule_id === partial || r.rule_id.startsWith(partial));
-  if (matches.length === 0) {
+  const d = decideToggle(loadAllRules(), partial, 'suppressed');
+  if (d.kind === 'not-found') {
     console.error(`No rule found matching "${partial}". Try \`forgen inspect rules\`.`);
     process.exit(1);
   }
-  if (matches.length > 1) {
-    console.error(`Ambiguous prefix "${partial}" — ${matches.length} rules match:`);
-    for (const r of matches) {
+  if (d.kind === 'ambiguous') {
+    console.error(`Ambiguous prefix "${partial}" — ${d.matches.length} rules match:`);
+    for (const r of d.matches) {
       console.error(`  ${r.rule_id}  [${r.strength}]  ${r.policy.slice(0, 60)}`);
     }
     console.error('Use a longer prefix or the full rule_id.');
     process.exit(1);
   }
-
-  const rule = matches[0];
-  if (rule.strength === 'hard') {
-    console.error(`Refusing to suppress hard rule "${rule.rule_id}" (ADR-002 immutability).`);
+  if (d.kind === 'hard') {
+    console.error(`Refusing to suppress hard rule "${d.rule.rule_id}" (ADR-002 immutability).`);
     console.error('  Hard rules require explicit removal from the rule source file.');
     process.exit(1);
   }
-
-  if (rule.status === 'suppressed') {
-    console.log(`Rule ${rule.rule_id} is already suppressed.`);
+  if (d.kind === 'already') {
+    console.log(`Rule ${d.rule.rule_id} is already suppressed.`);
     return;
   }
+  if (d.kind !== 'ok') return; // suppress 에는 not-revivable 이 없다
 
-  saveRule(withStatusChange(rule, 'suppressed', 'user: suppress-rule', 'cli'));
+  const rule = d.rule;
+  const { reason, by } = toggleReason('suppressed', 'cli');
+  saveRule(withStatusChange(rule, 'suppressed', reason, by));
   console.log(`✓ Suppressed rule ${rule.rule_id}`);
   console.log(`  Policy: ${rule.policy.slice(0, 80)}`);
   console.log(`  Re-activate with: forgen activate-rule ${rule.rule_id}`);
@@ -86,28 +87,28 @@ export async function handleActivateRule(args: string[]): Promise<void> {
     process.exit(2);
   }
 
-  const all = loadAllRules();
-  const matches = all.filter((r) => r.rule_id === partial || r.rule_id.startsWith(partial));
-  if (matches.length === 0) {
+  const d = decideToggle(loadAllRules(), partial, 'active');
+  if (d.kind === 'not-found') {
     console.error(`No rule found matching "${partial}".`);
     process.exit(1);
   }
-  if (matches.length > 1) {
-    console.error(`Ambiguous prefix "${partial}" — ${matches.length} rules. Use longer prefix.`);
+  if (d.kind === 'ambiguous') {
+    console.error(`Ambiguous prefix "${partial}" — ${d.matches.length} rules. Use longer prefix.`);
     process.exit(1);
   }
-
-  const rule = matches[0];
-  if (rule.status === 'active') {
-    console.log(`Rule ${rule.rule_id} is already active.`);
+  if (d.kind === 'already') {
+    console.log(`Rule ${d.rule.rule_id} is already active.`);
     return;
   }
-  if (rule.status === 'removed' || rule.status === 'superseded') {
-    console.error(`Cannot activate rule with status=${rule.status}. Edit the rule file directly.`);
+  if (d.kind === 'not-revivable') {
+    console.error(`Cannot activate rule with status=${d.status}. Edit the rule file directly.`);
     process.exit(1);
   }
+  if (d.kind !== 'ok') return; // activate 에는 hard 거부가 없다
 
-  saveRule(withStatusChange(rule, 'active', 'user: activate-rule', 'cli'));
+  const rule = d.rule;
+  const { reason, by } = toggleReason('active', 'cli');
+  saveRule(withStatusChange(rule, 'active', reason, by));
   console.log(`✓ Activated rule ${rule.rule_id}`);
   console.log(`  Policy: ${rule.policy.slice(0, 80)}`);
 }

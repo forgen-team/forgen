@@ -24,7 +24,7 @@ const EXPECTED_SUBCOMMANDS = new Set([
   'config', 'mcp', 'init', 'install', 'maintenance', 'dev',
   'notepad', 'inspect', 'doctor', 'uninstall', 'rule',
   'classify-enforce', 'rule-meta-scan', 'lifecycle-scan',
-  'suppress-rule', 'activate-rule', 'workflows', 'changelog',
+  'suppress-rule', 'activate-rule', 'workflows', 'changelog', 'ui',
   'help', '--help', '-h', '--version', '-V',
 ]);
 

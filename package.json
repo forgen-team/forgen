@@ -19,7 +19,7 @@
     }
   },
   "scripts": {
-    "build": "node scripts/clean-dist.cjs clean && tsc && node scripts/copy-assets.js && node scripts/clean-dist.cjs chmod",
+    "build": "node scripts/clean-dist.cjs clean && tsc && tsc -p tsconfig.ui.json && node scripts/copy-assets.js && node scripts/clean-dist.cjs chmod",
     "dev": "tsc --watch",
     "test": "vitest run",
     "test:watch": "vitest",
