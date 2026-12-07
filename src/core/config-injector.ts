@@ -33,8 +33,32 @@ interface ProjectMap {
 }
 
 /**
+ * 주입하지 않는 status. 은퇴한 규칙이 매 세션 컨텍스트로 되살아나면 안 된다.
+ * - retired: 솔루션/규칙 md 의 은퇴 (engine/solution-index.ts 가 같은 값을 걸러낸다)
+ * - removed / suppressed / superseded: JSON 규칙(store/rule-store)의 비활성 상태 (active 만 주입)
+ * 그 외(active, experiment, candidate, verified, mature)와 status 없는 파일은 주입한다.
+ */
+const NON_INJECTABLE_STATUSES = new Set(['retired', 'removed', 'suppressed', 'superseded']);
+
+/**
+ * 규칙 파일의 status. 정식 파서가 받아 주는 frontmatter 면 그 값을 쓰고,
+ * 파서가 거절한 파일(예: status: suppressed 는 SolutionStatus 에 없어 파싱 실패)도
+ * 원문 frontmatter 의 status 줄을 직접 읽어 은퇴 표시를 놓치지 않는다.
+ */
+function readRuleStatus(content: string, parsedStatus?: string): string | undefined {
+  if (parsedStatus) return parsedStatus;
+  const trimmed = content.trimStart();
+  if (!trimmed.startsWith('---')) return undefined;
+  const endIdx = trimmed.indexOf('---', 3);
+  if (endIdx === -1) return undefined;
+  const m = trimmed.slice(3, endIdx).match(/^status:\s*["']?([\w-]+)["']?\s*$/m);
+  return m?.[1];
+}
+
+/**
  * 디렉토리의 .md 파일에서 규칙 첫 줄(요약)을 추출.
- * trusted=false일 때 프롬프트 인젝션 스캔 적용.
+ * - 은퇴 status 파일과, 제목줄 외에 본문이 없는 파일은 건너뛴다.
+ * - trusted=false일 때 프롬프트 인젝션 스캔 적용.
  */
 function loadRulesFromDir(dir: string, trusted = true): string[] {
   if (!fs.existsSync(dir)) return [];
@@ -47,6 +71,9 @@ function loadRulesFromDir(dir: string, trusted = true): string[] {
 
         const content = fs.readFileSync(filePath, 'utf-8');
         const parsed = parseSolutionV3(content);
+        const status = readRuleStatus(content, parsed?.frontmatter.status);
+        if (status && NON_INJECTABLE_STATUSES.has(status)) return null;
+
         const body = parsed ? parsed.content : stripFrontmatter(content);
 
         if (!trusted) {
@@ -56,8 +83,8 @@ function loadRulesFromDir(dir: string, trusted = true): string[] {
           }
         }
 
-        const firstLine = firstMeaningfulLine(body);
-        return firstLine ?? f.replace('.md', '');
+        // 본문이 없으면 파일명으로 대신하지 않고 렌더링에서 뺀다 (제목어만 남는 줄 방지).
+        return firstMeaningfulLine(body);
       })
       .filter((rule): rule is string => Boolean(rule));
   } catch (e) {
@@ -74,12 +101,12 @@ function stripFrontmatter(content: string): string {
   return trimmed.slice(endIdx + 3);
 }
 
+/** 첫 본문 줄. 제목줄(`#`~`######`)은 모두 건너뛴다. 본문이 없으면 null. */
 function firstMeaningfulLine(content: string): string | null {
   for (const rawLine of content.split('\n')) {
     const line = rawLine.trim();
-    if (!line) continue;
-    if (line === '## Context' || line === '## Content') continue;
-    return line.replace(/^#+\s*/, '').trim();
+    if (!line || /^#{1,6}(\s|$)/.test(line)) continue;
+    return line;
   }
   return null;
 }
