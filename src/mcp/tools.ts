@@ -200,7 +200,7 @@ export function registerTools(server: McpServer): void {
   server.registerTool(
     'compound-stats',
     {
-      description: 'Get overview statistics of accumulated compound knowledge, counted from the files on disk: active/retired/indexed counts, pending-review count, approval rate ((verified+mature)/(active+retired)), and breakdown by status/type/scope.',
+      description: 'Get overview statistics of accumulated compound knowledge, counted from the files on disk: active/retired/indexed counts, pending-review count with the 3-way review queue summary (승인 권장/직접 판단/남김 + 근거 부족 outside the queue), approval rate ((verified+mature)/(active+retired)), and breakdown by status/type/scope.',
       annotations: { readOnlyHint: true },
     },
     async () => {
@@ -212,6 +212,11 @@ export function registerTools(server: McpServer): void {
         `Total solutions: ${stats.total} active + ${stats.retiredCount} retired (on disk)`,
         `Indexed for search: ${stats.indexed}`,
         `Pending review: ${stats.pendingReview}`,
+        stats.reviewQueue.summary,
+        ...(['recommend', 'judge', 'leave'] as const)
+          .filter((c) => stats.reviewQueue.top[c].length)
+          .map((c) => `  ${{ recommend: '승인 권장', judge: '직접 판단', leave: '남김' }[c]} 대표: ${stats.reviewQueue.top[c].join(', ')}`),
+        stats.pendingReview || stats.reviewQueue.insufficient ? '  (승인은 소유자가 forgen compound review 에서만. 자동 승격·삭제 없음)' : '',
         stats.approvalRate !== null
           ? `Approval rate: ${stats.approvalRate}% ((verified+mature) / (active+retired))`
           : '',

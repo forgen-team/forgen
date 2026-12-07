@@ -291,9 +291,9 @@ describe('getSolutionStats', () => {
     for (let i = 0; i < 3; i++) {
       writeSolution(`r${i}.md`, makeSolutionV3({ name: `r${i}`, status: 'retired', tags: ['r'] }));
     }
-    // 승인 대기: 후보 + 서로 다른 근거 세션 2곳 이상 + 부정 근거 0
+    // 승인 대기: 후보 + 서로 다른 근거 세션 3곳 이상. 근거 인용이 없으니 '남김'.
     writeSolution('p1.md', makeSolutionV3({ name: 'p1', status: 'candidate', tags: ['p'] })
-      .replace('extractedBy: "auto"', 'extractedBy: "auto"\nevidenceSessions: ["s-a", "s-b"]'));
+      .replace('extractedBy: "auto"', 'extractedBy: "auto"\nevidenceSessions: ["s-a", "s-b", "s-c"]'));
 
     const stats = getSolutionStats({ dirs: solDirs() });
     expect(stats.total).toBe(523); // 520 + v1 + m1 + p1
@@ -302,6 +302,8 @@ describe('getSolutionStats', () => {
     expect(stats.byStatus.retired).toBe(3);
     expect(stats.byStatus.candidate).toBe(521);
     expect(stats.pendingReview).toBe(1);
+    expect(stats.reviewQueue).toMatchObject({ recommend: 0, judge: 0, leave: 1, insufficient: 520 });
+    expect(stats.reviewQueue.summary).toBe('승인 대기: 승인 권장 0 · 직접 판단 0 · 남김 1 · 근거 부족(대기열 밖) 520');
     // 정의는 그대로: (verified + mature) / (활성 + 은퇴) = 2 / 526
     expect(stats.approvalRate).toBe(Math.round((2 / 526) * 100));
   });

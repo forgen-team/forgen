@@ -8,7 +8,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { STATE_DIR } from './paths.js';
 import { loadActiveRules } from '../store/rule-store.js';
-import { pendingReview } from '../engine/solution-review.js';
+import { buildReviewQueue, reviewQueueSize } from '../engine/solution-review.js';
 import { loadEvidence } from '../store/evidence-store.js';
 
 export const REVIEW_NOTICE_MIN = 3;
@@ -41,13 +41,14 @@ export function takeReviewNotice(now: number = Date.now()): string | null {
   const n = loadActiveRules().filter((r) => r.lifecycle?.phase === 'flagged').length;
   // 0.8.0 K2: 재관측된 솔루션 승인 대기도 같은 안내 한 줄에 합친다(승인함은 하나, 하루 1회).
   let s = 0;
-  try { s = pendingReview().length; } catch { /* 솔루션 폴더 문제는 무시 */ }
+  let rec = 0;
+  try { const q = buildReviewQueue(); s = reviewQueueSize(q); rec = q.recommend.length; } catch { /* 솔루션 폴더 문제는 무시 */ }
   // 0.8.0 §12: 근거가 모두 같은 프로젝트 안에서 나온(origin 기록) 범위 없는 룰 — 범위 제안 후보.
   let scopeCandidates = 0;
   try { scopeCandidates = countOriginScopedGlobals(); } catch { /* 무시 */ }
   const parts: string[] = [];
   if (n >= REVIEW_NOTICE_MIN) parts.push(`검토 대기 룰 ${n}개 — forgen rule review`);
-  if (s >= REVIEW_NOTICE_MIN) parts.push(`승인 대기 솔루션 ${s}개 — forgen compound review`);
+  if (s >= REVIEW_NOTICE_MIN) parts.push(`승인 대기 솔루션 ${s}개(승인 권장 ${rec}) — forgen compound review`);
   if (scopeCandidates >= REVIEW_NOTICE_MIN) parts.push(`범위 제안 후보 룰 ${scopeCandidates}개 — forgen rule classify-projects --from-sessions`);
   if (!parts.length) return null;
   try {
