@@ -16,6 +16,7 @@ import { withFileLockSync } from '../hooks/shared/file-lock.js';
 import { atomicWriteJSON, safeReadJSON } from '../hooks/shared/atomic-write.js';
 import { blocksByDay, computeRuleHealth, readRealBlocks, sortedCounts, type RuleHealth, type RuleHealthDay } from './rule-health.js';
 import { readRuleFiles } from './rule-list-json.js';
+import { ruleCountersFromLog } from '../engine/lifecycle/signals.js';
 
 export const DAILY_SCHEMA = 'forgen-daily/v1';
 export const HISTORY_SCHEMA = 'forgen-rule-history/v1';
@@ -63,11 +64,13 @@ function forgenVersion(): string | null {
 
 export const SNAPSHOT_COLUMNS = ['id', 'status', 'phase', 'inject', 'violation', 'bypass'];
 
-function ruleSnapshotRows(): Array<Array<string | number | null>> {
-  return readRuleFiles(ME_RULES).map((r) => [
-    r.rule_id, r.status, r.lifecycle?.phase ?? null,
-    r.lifecycle?.inject_count ?? 0, r.lifecycle?.violation_count ?? 0, r.lifecycle?.bypass_count ?? 0,
-  ]);
+/** violation·bypass 는 사건 로그 계산값(룰 JSON 저장값은 캐시). inject 는 아직 저장 카운터. */
+function ruleSnapshotRows(now?: number): Array<Array<string | number | null>> {
+  const counters = ruleCountersFromLog(now);
+  return readRuleFiles(ME_RULES).map((r) => {
+    const c = counters.get(r.rule_id);
+    return [r.rule_id, r.status, r.lifecycle?.phase ?? null, r.lifecycle?.inject_count ?? 0, c?.violation_count ?? 0, c?.bypass_count ?? 0];
+  });
 }
 
 function totalsOf(d: RuleHealthDay): DayTotals {
@@ -119,7 +122,7 @@ export function recordClosedDays(opts: { limit?: number; now?: number } = {}): R
             totals: totalsOf(day),
             blocksByRule: Object.fromEntries(blockDays.get(d) ?? new Map()),
             // 룰 스냅샷은 가장 최근 날에만(쓰는 순간 값). 다시 쓰는 경우 예전 스냅샷은 보존.
-            rules: d === yesterday ? { asOf: writtenAt, columns: SNAPSHOT_COLUMNS, rows: ruleSnapshotRows() } : prev?.rules ?? null,
+            rules: d === yesterday ? { asOf: writtenAt, columns: SNAPSHOT_COLUMNS, rows: ruleSnapshotRows(now) } : prev?.rules ?? null,
           };
           atomicWriteJSON(path.join(dailyDir(), `${d}.json`), file);
           written.push(d);

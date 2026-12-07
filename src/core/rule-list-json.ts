@@ -10,6 +10,7 @@ import * as path from 'node:path';
 import { ME_BEHAVIOR, ME_RULES, ME_RULES_ARCHIVE } from './paths.js';
 import { CURRENT_RULE_SCHEMA_VERSION, type Evidence, type Rule } from '../store/types.js';
 import { ruleEnforced, enforceabilityLabel } from '../engine/rule-detectability.js';
+import { ruleCountersFromLog, type RuleCounters } from '../engine/lifecycle/signals.js';
 
 export const RULE_LIST_SCHEMA = 'forgen-rule-list/v1';
 const MAX_EVIDENCE = 20;
@@ -88,8 +89,13 @@ function evidenceOf(refs: readonly string[], cache: Map<string, Evidence | null>
   return { items: items.slice(0, MAX_EVIDENCE), truncated: Math.max(0, items.length - MAX_EVIDENCE) };
 }
 
-export function toRuleListItem(r: Rule, archived: boolean, cache: Map<string, Evidence | null> = new Map()): RuleListItem {
+/**
+ * violation·bypass 는 룰 JSON 의 저장값이 아니라 사건 로그 계산값(ruleCountersFromLog)이다 — 저장값은
+ * lifecycle-scan --apply 때만 맞춰지는 캐시라 어긋나 있을 수 있다. inject 는 아직 저장 카운터다.
+ */
+export function toRuleListItem(r: Rule, archived: boolean, cache: Map<string, Evidence | null> = new Map(), counters?: Map<string, RuleCounters>): RuleListItem {
   const lc = r.lifecycle;
+  const computed = (counters ?? ruleCountersFromLog()).get(r.rule_id);
   const ev = evidenceOf(r.evidence_refs ?? [], cache);
   const enforced = ruleEnforced(r);
   return {
@@ -108,9 +114,10 @@ export function toRuleListItem(r: Rule, archived: boolean, cache: Map<string, Ev
     renderKey: r.render_key,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
-    counts: { inject: n(lc?.inject_count), violation: n(lc?.violation_count), bypass: n(lc?.bypass_count) },
+    counts: { inject: n(lc?.inject_count), violation: computed?.violation_count ?? 0, bypass: computed?.bypass_count ?? 0 },
     lastInjectAt: lc?.last_inject_at ?? null,
-    lastViolationAt: lc?.last_violation_at ?? null,
+    // 보존 창 밖의 마지막 위반은 로그에 없으므로 저장값으로 보완한다.
+    lastViolationAt: computed?.last_violation_at ?? lc?.last_violation_at ?? null,
     enforce: {
       hasEnforceVia: (r.enforce_via ?? []).length > 0,
       mode: enforced ? 'block' : 'advise',
@@ -127,11 +134,12 @@ export function toRuleListItem(r: Rule, archived: boolean, cache: Map<string, Ev
 
 export function buildRuleList(opts: { archive?: boolean; now?: number } = {}): RuleList {
   const cache = new Map<string, Evidence | null>();
+  const counters = ruleCountersFromLog(opts.now);
   const current = readRuleFiles(ME_RULES);
   const ids = new Set(current.map((r) => r.rule_id));
-  const rules = current.map((r) => toRuleListItem(r, false, cache));
+  const rules = current.map((r) => toRuleListItem(r, false, cache, counters));
   if (opts.archive) {
-    for (const r of readRuleFiles(ME_RULES_ARCHIVE)) if (!ids.has(r.rule_id)) rules.push(toRuleListItem(r, true, cache));
+    for (const r of readRuleFiles(ME_RULES_ARCHIVE)) if (!ids.has(r.rule_id)) rules.push(toRuleListItem(r, true, cache, counters));
   }
   rules.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
   return { schema: RULE_LIST_SCHEMA, generatedAt: new Date(opts.now ?? Date.now()).toISOString(), rules };

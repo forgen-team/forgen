@@ -42,7 +42,18 @@ describe('forgen rule list --json', () => {
     const e1 = correction('2026-11-10T00:00:00Z', '내가 한 말 그대로');
     const e2 = correction('2026-11-12T00:00:00Z');
     const base = rule('a', { evidence_refs: [e1, e2], projects: ['alpha'] }) as never as Parameters<typeof withStatusChange>[0];
-    saveRule({ ...base, lifecycle: { ...base.lifecycle!, inject_count: 5, violation_count: 2, bypass_count: 1, last_inject_at: '2026-11-17T00:00:00Z' } });
+    // violation·bypass 는 저장값(99·9)이 아니라 사건 로그 계산값이다. 같은 세션·같은 사유의 반복 차단은 1회.
+    saveRule({ ...base, lifecycle: { ...base.lifecycle!, inject_count: 5, violation_count: 99, bypass_count: 9, last_inject_at: '2026-11-17T00:00:00Z' } });
+    const enf = path.join(TMP_HOME, 'state', 'enforcement');
+    fs.mkdirSync(enf, { recursive: true });
+    const S2 = '22222222-2222-4222-8222-222222222222';
+    fs.writeFileSync(path.join(enf, 'violations.jsonl'), [
+      { at: '2026-11-15T00:00:00Z', rule_id: 'a', session_id: SID, kind: 'block', matched: '응답 1줄 위반' },
+      { at: '2026-11-15T00:01:00Z', rule_id: 'a', session_id: SID, kind: 'block', matched: '응답 2줄 위반' },
+      { at: '2026-11-16T00:00:00Z', rule_id: 'a', session_id: S2, kind: 'block', matched: '응답 1줄 위반' },
+      { at: '2026-11-16T00:02:00Z', rule_id: 'a', session_id: S2, kind: 'bypass_confirmed' },
+      { at: '2026-11-16T00:03:00Z', rule_id: 'a', session_id: S2, kind: 'correction' },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n');
     rule('c', { status: 'candidate', source: 'behavior_inference', render_key: 'auto:w.c' });
     saveRule(withStatusChange(rule('s') as never, 'suppressed', 'user', 'cli'));
     const list = buildRuleList({ now: NOW });

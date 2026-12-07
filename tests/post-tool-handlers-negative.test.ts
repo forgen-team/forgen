@@ -406,3 +406,90 @@ describe('checkCompoundNegative — 기본 가드', () => {
     expect(readNegative(fp)).toBe(0);
   });
 });
+
+// ── 2-1: negative 는 사건 로그(evidence-events.jsonl)에서 계산, 세션·해법당 1회 ──
+import { countEvents } from '../src/engine/event-counters.js';
+import { readEvidenceEvents, solutionEvidenceFromEvents, reconcileSolutionEvidence, EVIDENCE_EVENTS_PATH } from '../src/engine/evidence-events.js';
+
+function setNegative(filePath: string, negative: number, injected: number) {
+  const sol = parseSolutionV3(fs.readFileSync(filePath, 'utf-8'))!;
+  sol.frontmatter.evidence = { ...sol.frontmatter.evidence, negative, injected };
+  fs.writeFileSync(filePath, serializeSolutionV3(sol));
+}
+
+describe('countEvents — 공용 계산 함수', () => {
+  it('같은 세션의 같은 (주체, 종류, 숫자만 다른 대상) 은 1회, 다른 세션은 따로 센다', () => {
+    const m = countEvents([
+      { subject: 'A', kind: 'negative', session: 's1', target: 'line 12 failed' },
+      { subject: 'A', kind: 'negative', session: 's1', target: 'line 99 failed' },
+      { subject: 'A', kind: 'negative', session: 's2', target: 'line 12 failed' },
+    ]);
+    expect(m.get('A')).toEqual({ negative: 2 });
+  });
+  it('ok:null 과 주체 없는 사건은 세지 않고, weight 는 중복 제거 없이 더한다', () => {
+    const m = countEvents([
+      { subject: 'A', kind: 'negative', session: 's1', ok: null },
+      { subject: null, kind: 'negative', session: 's1' },
+      { subject: 'A', kind: 'negative', session: '__baseline__', weight: 2 },
+      { subject: 'A', kind: 'negative', session: '__baseline__', weight: 2 },
+    ]);
+    expect(m.get('A')).toEqual({ negative: 4 });
+    expect(m.size).toBe(1);
+  });
+});
+
+describe('checkCompoundNegative — 세션 안 중복 제거 (계획 2-1)', () => {
+  it('같은 세션에서 Bash 실패 10번이어도 negative +1, 다른 세션은 +1 더', () => {
+    const fp = writeSolution('dup-sol', ['react'], ['useState']);
+    const sol = [{ name: 'dup-sol', identifiers: ['useState'], tags: ['react'], status: 'experiment' }];
+    writeInjectionCache('sA', sol);
+    for (let i = 0; i < 10; i++) checkCompoundNegative('Bash', `error TS23${i}: useState is not defined`, 'sA');
+    expect(readNegative(fp)).toBe(1);
+    writeInjectionCache('sB', sol);
+    checkCompoundNegative('Bash', 'error TS2345: useState is not defined', 'sB');
+    expect(readNegative(fp)).toBe(2);
+    // 캐시 = 로그 재계산
+    expect(solutionEvidenceFromEvents().get('dup-sol')).toEqual({ negative: readNegative(fp) });
+    expect(readEvidenceEvents().filter((e) => e.solution === 'dup-sol')).toHaveLength(2);
+  });
+
+  it('약한 매칭(tag 1개)은 ok:null 로 한 줄만 남기고 세지 않는다', () => {
+    const fp = writeSolution('weak-sol', ['react', 'unrelated-thing'], []);
+    writeInjectionCache('sW', [{ name: 'weak-sol', tags: ['react', 'unrelated-thing'], status: 'experiment' }]);
+    checkCompoundNegative('Bash', 'error TS2345: react thing broke', 'sW');
+    checkCompoundNegative('Bash', 'error TS2346: react thing broke', 'sW');
+    expect(readNegative(fp)).toBe(0);
+    const ev = readEvidenceEvents().filter((e) => e.solution === 'weak-sol');
+    expect(ev).toHaveLength(1);
+    expect(ev[0].ok).toBeNull();
+    expect(solutionEvidenceFromEvents().get('weak-sol')).toBeUndefined();
+  });
+});
+
+describe('reconcileSolutionEvidence — 기존 부풀린 값 마이그레이션 (dry-run 우선)', () => {
+  it('미리보기는 쓰지 않고, 적용하면 min(저장값, 주입) 기준선 + 로그 사건으로 맞추며 두 번째는 할 일이 없다', () => {
+    const fp = writeSolution('inflated', ['x'], []);
+    setNegative(fp, 413, 2);
+    const ok = writeSolution('clean', ['x'], []);
+    setNegative(ok, 0, 5);
+
+    const preview = reconcileSolutionEvidence();
+    expect(preview).toEqual([expect.objectContaining({ solution: 'inflated', stored: 413, computed: 2, baseline: 2 })]);
+    expect(readNegative(fp)).toBe(413);
+    expect(fs.existsSync(EVIDENCE_EVENTS_PATH)).toBe(false);
+
+    reconcileSolutionEvidence({ apply: true });
+    expect(readNegative(fp)).toBe(2);
+    expect(solutionEvidenceFromEvents().get('inflated')).toEqual({ negative: 2 });
+    expect(reconcileSolutionEvidence()).toEqual([]);
+
+    // 이후 새 세션 사건은 기준선 위에 더해진다
+    writeInjectionCache('sN', [{ name: 'inflated', identifiers: ['useState'], tags: [], status: 'experiment' }]);
+    const sol = parseSolutionV3(fs.readFileSync(fp, 'utf-8'))!;
+    sol.frontmatter.identifiers = ['useState'];
+    fs.writeFileSync(fp, serializeSolutionV3(sol));
+    checkCompoundNegative('Bash', 'error TS2345: useState is not defined', 'sN');
+    expect(readNegative(fp)).toBe(3);
+    expect(solutionEvidenceFromEvents().get('inflated')).toEqual({ negative: 3 });
+  });
+});

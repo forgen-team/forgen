@@ -10,7 +10,7 @@ import * as path from 'node:path';
 import { loadAllRules, saveRule, syncRuleCounters } from '../../store/rule-store.js';
 import { STATE_DIR } from '../../core/paths.js';
 import { enforceability } from '../rule-detectability.js';
-import { collectSignals, deriveRuleCounters, passCountsByRule, readViolationsWindow, ROTATED_KEEP_DAYS, isConfirmedBypass, isSyntheticEntry } from './signals.js';
+import { collectSignals, ruleCountersFromLog, passCountsByRule, readViolationsWindow, isConfirmedBypass, isSyntheticEntry } from './signals.js';
 import { detect as detectT2 } from './trigger-t2-violation.js';
 import { detect as detectT3 } from './trigger-t3-bypass.js';
 import { detect as detectT4 } from './trigger-t4-decay.js';
@@ -65,16 +65,19 @@ export async function handleLifecycleScan(args: string[]): Promise<void> {
 
   // 카운터 재계산 — 룰 JSON 의 violation_count/bypass_count 는 훅 경로가 갱신하지 않는 캐시라
   // 로그(보존 범위 전체, 회전본 포함)에서 다시 계산한다. dry-run 은 차이만 보여준다.
-  const counters = deriveRuleCounters(readViolationsWindow(ROTATED_KEEP_DAYS, now));
+  // 읽는 쪽은 이미 ruleCountersFromLog 계산값을 쓴다 — 여기서 쓰는 JSON 값은 외부 도구용 캐시다.
+  const counters = ruleCountersFromLog(now);
   const counterDiffs = rules.filter((r) => {
     const c = counters.get(r.rule_id);
-    return (r.lifecycle?.violation_count ?? 0) !== (c?.violation_count ?? 0) || (r.lifecycle?.bypass_count ?? 0) !== (c?.bypass_count ?? 0);
+    return (r.lifecycle?.violation_count ?? 0) !== (c?.violation_count ?? 0)
+      || (r.lifecycle?.bypass_count ?? 0) !== (c?.bypass_count ?? 0)
+      || (r.lifecycle?.accept_count ?? 0) !== (c?.accept_count ?? 0);
   });
-  console.log(`  Counters: ${counterDiffs.length} rule(s) differ from logs (violation_count/bypass_count)${apply ? '' : ' — --apply 로 동기화'}\n`);
+  console.log(`  Counters: ${counterDiffs.length} rule(s) cache differs from logs (violation/bypass/accept)${apply ? '' : ' — --apply 로 캐시 동기화'}\n`);
   // Meta apply 가 원본 rule 객체로 다시 저장하므로 카운터 동기화는 항상 마지막에 한다.
   const applyCounters = (): number => {
     let n = 0;
-    for (const r of counterDiffs) if (syncRuleCounters(r.rule_id, counters.get(r.rule_id) ?? { violation_count: 0, bypass_count: 0 })) n++;
+    for (const r of counterDiffs) if (syncRuleCounters(r.rule_id, counters.get(r.rule_id) ?? { violation_count: 0, bypass_count: 0, accept_count: 0 })) n++;
     return n;
   };
 

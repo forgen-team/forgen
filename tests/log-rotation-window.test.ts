@@ -92,13 +92,30 @@ describe('lifecycle 카운터는 로그에서 파생', () => {
   const v = (o: Partial<ViolationEntry>): ViolationEntry => ({ at: '2026-10-01T00:00:00.000Z', rule_id: 'R1', session_id: '11111111-2222-4333-8444-555555555555', source: 'x', kind: 'block', ...o } as ViolationEntry);
 
   it('실차단/명시 우회만 세고 합성 세션·correction 은 제외한다', () => {
+    const S2 = '22222222-2222-4333-8444-555555555555';
     const m = deriveRuleCounters([
-      v({}), v({ at: '2026-10-03T00:00:00.000Z' }), v({ kind: 'deny' }),
+      v({ matched: '사유 A' }), v({ at: '2026-10-03T00:00:00.000Z', matched: '사유 B' }), v({ kind: 'deny', session_id: S2, matched: '사유 A' }),
       v({ session_id: 'default' }), v({ kind: 'correction' }),
       v({ kind: 'bypass_confirmed' }), v({ rule_id: 'R2' }),
     ]);
-    expect(m.get('R1')).toEqual({ violation_count: 3, bypass_count: 1, last_violation_at: '2026-10-03T00:00:00.000Z' });
+    expect(m.get('R1')).toEqual({ violation_count: 3, bypass_count: 1, accept_count: 0, last_violation_at: '2026-10-03T00:00:00.000Z' });
     expect(m.get('R2')?.violation_count).toBe(1);
+  });
+
+  it('같은 세션의 같은 (룰, 종류, 숫자만 다른 사유) 는 1회 — block 과 deny 는 같은 위반 종류', () => {
+    const m = deriveRuleCounters([
+      v({ matched: '12번째 줄 위반' }), v({ matched: '13번째 줄 위반', at: '2026-10-02T00:00:00.000Z' }), v({ kind: 'deny', matched: '12번째 줄 위반' }),
+    ]);
+    expect(m.get('R1')).toEqual({ violation_count: 1, bypass_count: 0, accept_count: 0, last_violation_at: '2026-10-02T00:00:00.000Z' });
+  });
+
+  it('accept 는 acknowledgments 에서 세션·룰당 1회, rule_id 없는 기록(귀속 불확실)은 세지 않는다', () => {
+    const sid = '11111111-2222-4333-8444-555555555555';
+    const m = deriveRuleCounters([], [
+      { rule_id: 'R1', session_id: sid }, { rule_id: 'R1', session_id: sid }, { session_id: sid }, { rule_id: 'R1', session_id: 'default' },
+    ]);
+    expect(m.get('R1')).toEqual({ violation_count: 0, bypass_count: 0, accept_count: 1 });
+    expect([...m.keys()]).toEqual(['R1']);
   });
 });
 

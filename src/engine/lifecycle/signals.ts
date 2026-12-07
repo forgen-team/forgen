@@ -37,6 +37,7 @@ import { listRotated, logFilesWithin, readJsonlSafe, readJsonlWindow, ROTATED_KE
 export { listRotated, logFilesWithin, readJsonlSafe, readJsonlWindow, ROTATED_KEEP_MAX, ROTATED_KEEP_DAYS };
 export type { RotatedFile } from './rotated-logs.js';
 import { STATE_DIR as FORGEN_STATE_DIR } from '../../core/paths.js';
+import { countEvents, type CountableEvent } from '../event-counters.js';
 
 const ENFORCEMENT_DIR = path.join(FORGEN_STATE_DIR, 'enforcement');
 const VIOLATIONS_PATH = path.join(ENFORCEMENT_DIR, 'violations.jsonl');
@@ -410,26 +411,66 @@ export function collectSignals(rule: Rule, inputs: SignalInputs = {}): RuleSigna
   };
 }
 
+export interface RuleCounters { violation_count: number; bypass_count: number; accept_count: number; last_violation_at?: string }
+
+/** 차단 뒤 고쳐서 통과(stop-guard acknowledgeSessionBlocks) 기록. */
+export interface AckEntry { at?: string; rule_id?: string; session_id?: string; synthetic?: true }
+
 /**
- * 룰별 위반/우회 카운터를 로그에서 재계산 (lifecycle-scan --apply 가 룰 JSON 에 저장).
- * 원천은 항상 로그다 — 룰 JSON 의 violation_count/bypass_count 는 이 값의 캐시일 뿐이며
- * 보존된 로그 범위(회전본 포함) 안의 합계다. 훅 경로에서는 갱신하지 않는다.
+ * 룰별 위반·우회·준수 카운터를 사건 로그에서 계산한다. 원천은 항상 로그이고 룰 JSON 의 카운터는 캐시다.
+ *
+ * 정의(바꾸지 않음): violation = 실제 차단(block/deny), bypass = 확인된 우회(bypass_confirmed),
+ * accept = 차단 뒤 고쳐서 통과(acknowledgments.jsonl). 자문(correction)은 어느 쪽에도 넣지 않는다.
+ * 세는 방법은 event-counters.countEvents 하나: 같은 세션의 같은 (룰, 종류, 정규화된 사유) 는 1회,
+ * 룰 id 없는 기록은 귀속 불확실이라 세지 않는다. 범위는 보존된 로그(회전본 포함) 안이다.
  */
-export function deriveRuleCounters(violations: ViolationEntry[]): Map<string, { violation_count: number; bypass_count: number; last_violation_at?: string }> {
-  const m = new Map<string, { violation_count: number; bypass_count: number; last_violation_at?: string }>();
+export function deriveRuleCounters(violations: ViolationEntry[], acks: AckEntry[] = []): Map<string, RuleCounters> {
+  const events: CountableEvent[] = [];
+  const last = new Map<string, string>();
   for (const v of violations) {
     const real = isRealBlock(v);
     if (!real && !isConfirmedBypass(v)) continue;
-    const c = m.get(v.rule_id) ?? { violation_count: 0, bypass_count: 0 };
-    if (real) {
-      c.violation_count++;
-      if (!c.last_violation_at || v.at > c.last_violation_at) c.last_violation_at = v.at;
-    } else {
-      c.bypass_count++;
-    }
-    m.set(v.rule_id, c);
+    events.push({ subject: v.rule_id, kind: real ? 'violation' : 'bypass', session: v.session_id, target: v.matched });
+    if (real && v.rule_id && (!last.has(v.rule_id) || v.at > (last.get(v.rule_id) as string))) last.set(v.rule_id, v.at);
+  }
+  for (const a of acks) {
+    if (isSyntheticEntry(a)) continue;
+    events.push({ subject: a.rule_id, kind: 'accept', session: a.session_id });
+  }
+  const m = new Map<string, RuleCounters>();
+  for (const [id, c] of countEvents(events)) {
+    const row: RuleCounters = { violation_count: c.violation ?? 0, bypass_count: c.bypass ?? 0, accept_count: c.accept ?? 0 };
+    const at = last.get(id);
+    if (at) row.last_violation_at = at;
+    m.set(id, row);
   }
   return m;
+}
+
+export const ACKS_PATH = path.join(ENFORCEMENT_DIR, 'acknowledgments.jsonl');
+
+let countersMemo: { sig: string; value: Map<string, RuleCounters> } | null = null;
+
+function logSignature(files: string[]): string {
+  return files.map((f) => {
+    try { const st = fs.statSync(f); return `${f}:${st.size}:${st.mtimeMs}`; } catch { return `${f}:-`; }
+  }).join('|');
+}
+
+/**
+ * 읽는 쪽(rule list·daily 스냅샷·lifecycle-scan)의 단일 진입점. 로그 파일 크기·mtime 이 같으면
+ * 프로세스 안에서 계산을 재사용한다(같은 CLI 호출에서 룰마다 다시 읽지 않게).
+ */
+export function ruleCountersFromLog(now: number = Date.now()): Map<string, RuleCounters> {
+  const files = [...logFilesWithin(VIOLATIONS_PATH, ROTATED_KEEP_DAYS, now), ...logFilesWithin(ACKS_PATH, ROTATED_KEEP_DAYS, now)];
+  const sig = logSignature(files);
+  if (countersMemo?.sig === sig) return countersMemo.value;
+  const value = deriveRuleCounters(
+    readJsonlWindow<ViolationEntry>(VIOLATIONS_PATH, ROTATED_KEEP_DAYS, now),
+    readJsonlWindow<AckEntry>(ACKS_PATH, ROTATED_KEEP_DAYS, now),
+  );
+  countersMemo = { sig, value };
+  return value;
 }
 
 export function collectAllSignals(rules: Rule[], inputs: SignalInputs = {}): Map<string, RuleSignals> {
