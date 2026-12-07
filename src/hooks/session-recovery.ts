@@ -202,6 +202,8 @@ async function main(): Promise<void> {
       const { isCodexRuntime, buildRulesContext } = await import('../host/codex-rules-context.js');
       const { reclaimRenderedRuleFiles } = await import('../core/rendered-rules-manifest.js');
       reclaimRenderedRuleFiles(sessionContext.cwd);
+      // 고정 규칙 블록 갱신은 규칙 파일 회수와 같은 이 시점에서만 한다(블록이 이미 있는 파일만, 새로 만들지 않음).
+      try { (await import('../core/pinned-rules.js')).refreshPinnedBlockIfPresent(); } catch (e) { log.debug('고정 규칙 블록 갱신 실패 (fail-open)', e); }
       return await buildRulesContext(sessionContext.cwd, v1RenderedRules, isCodexRuntime() ? 'codex' : 'claude');
     } catch (e) {
       log.debug('rules block 생성 실패 (fail-open)', e);

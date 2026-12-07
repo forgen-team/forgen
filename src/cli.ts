@@ -468,6 +468,9 @@ async function handleRuleNamespace(args: string[]): Promise<void> {
     forgen rule merge-explicit [--apply <id...>]  list proposed merges (with ids); apply only the listed ids
     forgen rule restore-demoted [--apply]  restore precision-auto-demoted (advise) rules to their previous mode (preview by default)
     forgen rule advise <id-or-prefix>      Record-only mode (no block); hard rules refused
+    forgen rule pin <id-or-prefix> [--write]   Pin a must-keep rule (also written to ~/.claude/rules/forgen-pinned.md)
+    forgen rule unpin <id-or-prefix> [--write] Unpin a rule
+    forgen rule pins [--write]             List pins + candidates; preview (or write) the pinned block
 `);
     return;
   }
@@ -477,6 +480,13 @@ async function handleRuleNamespace(args: string[]): Promise<void> {
     recordFrozenUse('rule-recovery', { notice: true });
   }
   switch (sub) {
+    case 'pin':
+    case 'unpin':
+    case 'pins': {
+      const { handlePinCommand } = await import('./core/pin-cli.js');
+      await handlePinCommand(sub, rest);
+      return;
+    }
     case 'list': {
       if (rest.includes('--json')) {
         const { buildRuleList } = await import('./core/rule-list-json.js');

@@ -15,8 +15,8 @@ export function helpKo(version: string): string {
                                     개인화 입구(처음이면 질문 4개 온보딩)
     forgen inspect [profile|rules|corrections|session]
                                     지금 상태 보기(evidence → corrections 별칭)
-    forgen rule <list|suppress|activate|scan|health-scan|classify>
-                                    룰 관리 — 보기·끄기·켜기·점검·분류 (자세히: forgen rule help)
+    forgen rule <list|suppress|activate|pin|unpin|pins|scan|health-scan|classify>
+                                    룰 관리 — 보기·끄기·켜기·고정·점검·분류 (자세히: forgen rule help)
     forgen status [보기]            한 화면 상태 — 보기:
                                       --compound  축적 지식 상태 + 최근 불러온 것
                                       --profile   4축 프로필 + 최근 교정
