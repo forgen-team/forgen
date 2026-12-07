@@ -38,10 +38,18 @@ const SESSION_SCOPED_PREFIXES = [
   'work-context-', // 0.8.0 S1: 세션별 현재 작업 위치
   'tier2-session-', // 0.9.0 두 층: 세션별 2층 후보(낱말·문장)
   'current-model-', // W4-3 per-model 가드 프로필의 세션별 모델 캐시
-  'solution-cache-', // 세션별 솔루션 주입 중복 방지 캐시 (loadSessionCache 가 24h 지나면 어차피 만료로 본다)
 ];
 
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * solution-cache-* / state/sessions/*.json 전용 보존 기간 (계획서 §3 1-4: 14일).
+ * 위 SESSION_SCOPED_PREFIXES 의 7일(DEFAULT_RETENTION_MS)과 별개다.
+ * solution-cache 는 loadSessionCache 가 24h 지나면 어차피 만료로 보고, state/sessions 는
+ * 최근 3세션 mismatch 롤링 평가에만 읽히므로 더 길게 둬도 잃는 것이 없다.
+ */
+export const SESSION_ARTIFACT_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+const SOLUTION_CACHE_PREFIX = 'solution-cache-';
 
 /** 세션 상태 파일(state/sessions/<id>.json) 은 보존 기간과 무관하게 최신 N개를 남긴다 (mismatch 롤링 평가·inspect session 용). */
 const SESSION_STATE_KEEP_NEWEST = 10;
@@ -52,10 +60,13 @@ export interface PruneReport {
   pruned: number;
   bytesFreed: number;
   retentionDays: number;
+  /** solution-cache-* / state/sessions 에 적용된 보존 일수 */
+  sessionArtifactRetentionDays: number;
   dryRun: boolean;
   /** 대상별 정리 건수 (state 세션 파일 / outcomes / block-count / 회전 로그 / state/sessions 상태 파일) */
   breakdown: {
     stateFiles: number;
+    solutionCache: number;
     outcomes: number;
     blockCounters: number;
     rotatedLogs: number;
@@ -67,6 +78,8 @@ export interface PruneReport {
 
 export interface PruneOptions {
   retentionMs?: number;
+  /** solution-cache-* / state/sessions 전용 보존 기간. 기본 14일. */
+  sessionArtifactRetentionMs?: number;
   dryRun?: boolean;
   /** Override the state directory. Used by tests. */
   stateDir?: string;
@@ -134,7 +147,7 @@ function collectActiveSessionIds(stateDir: string, cutoff: number): Set<string> 
     return ids;
   }
   for (const name of entries) {
-    if (!hasSessionPrefix(name)) continue;
+    if (!hasSessionPrefix(name) && !name.startsWith(SOLUTION_CACHE_PREFIX)) continue;
     let mtimeMs: number;
     try {
       mtimeMs = fs.statSync(path.join(stateDir, name)).mtimeMs;
@@ -316,8 +329,11 @@ export function pruneState(opts: PruneOptions = {}): PruneReport {
   const outcomesDir = opts.outcomesDir ?? OUTCOMES_DIR;
   const now = opts.now ?? Date.now();
   const cutoff = now - retentionMs;
+  const artifactRetentionMs = opts.sessionArtifactRetentionMs ?? SESSION_ARTIFACT_RETENTION_MS;
+  const artifactCutoff = now - artifactRetentionMs;
 
   const state = pruneDir(stateDir, cutoff, dryRun, hasSessionPrefix);
+  const solutionCache = pruneDir(stateDir, artifactCutoff, dryRun, (n) => n.startsWith(SOLUTION_CACHE_PREFIX));
   // outcomes/*.jsonl: one file per session, session-scoped by design.
   // These compound over time exactly like state session files.
   const outcomes = pruneDir(outcomesDir, cutoff, dryRun, (n) => n.endsWith('.jsonl'));
@@ -329,17 +345,19 @@ export function pruneState(opts: PruneOptions = {}): PruneReport {
   const rotatedLogs = pruneRotatedEnforcementLogs({ stateDir, dryRun, now });
 
   // state/sessions/<id>.json — 세션 시작마다 1개씩 쌓이는 v1 effective state.
-  const sessionStates = pruneSessionStates(stateDir, cutoff, dryRun);
+  const sessionStates = pruneSessionStates(stateDir, artifactCutoff, dryRun);
 
-  const parts = [state, outcomes, blockCounters, rotatedLogs, sessionStates];
+  const parts = [state, solutionCache, outcomes, blockCounters, rotatedLogs, sessionStates];
   return {
     scanned: parts.reduce((n, p) => n + p.scanned, 0),
     pruned: parts.reduce((n, p) => n + p.pruned, 0),
     bytesFreed: parts.reduce((n, p) => n + p.bytes, 0),
     retentionDays: Math.round(retentionMs / (24 * 60 * 60 * 1000)),
+    sessionArtifactRetentionDays: Math.round(artifactRetentionMs / (24 * 60 * 60 * 1000)),
     dryRun,
     breakdown: {
       stateFiles: state.pruned,
+      solutionCache: solutionCache.pruned,
       outcomes: outcomes.pruned,
       blockCounters: blockCounters.pruned,
       rotatedLogs: rotatedLogs.pruned,

@@ -136,14 +136,14 @@ describe('state-gc pruneState', () => {
       sessionsDir = path.join(stateDir, 'sessions');
     });
 
-    it('solution-cache-* 는 7일 넘은 것만 지우고 최근 것은 남긴다 (비-UUID id 포함)', () => {
+    it('solution-cache-* 는 14일 넘은 것만 지우고 최근 것은 남긴다 (비-UUID id 포함)', () => {
       const now = Date.now();
-      writeFileAt(path.join(stateDir, `solution-cache-${sid(1)}.json`), now - 10 * DAY);
-      writeFileAt(path.join(stateDir, 'solution-cache-ses_oldCodexId.json'), now - 10 * DAY);
+      writeFileAt(path.join(stateDir, `solution-cache-${sid(1)}.json`), now - 20 * DAY);
+      writeFileAt(path.join(stateDir, 'solution-cache-ses_oldCodexId.json'), now - 20 * DAY);
       writeFileAt(path.join(stateDir, `solution-cache-${sid(2)}.json`), now - 1 * DAY);
 
       const report = pruneState({ stateDir, outcomesDir, now, dryRun: false });
-      expect(report.breakdown.stateFiles).toBe(2);
+      expect(report.breakdown.solutionCache).toBe(2);
       expect(fs.existsSync(path.join(stateDir, `solution-cache-${sid(1)}.json`))).toBe(false);
       expect(fs.existsSync(path.join(stateDir, 'solution-cache-ses_oldCodexId.json'))).toBe(false);
       expect(fs.existsSync(path.join(stateDir, `solution-cache-${sid(2)}.json`))).toBe(true);
@@ -151,7 +151,7 @@ describe('state-gc pruneState', () => {
 
     it('state/sessions/*.json 은 오래된 것만 지우고, 최신 10개와 최근 파일은 남긴다', () => {
       const now = Date.now();
-      // 오래된 15개 (30일 전부터 하루 간격 → 모두 7일 초과) + 최근 2개
+      // 오래된 15개 (30일 전부터 하루 간격 → 모두 14일 초과) + 최근 2개
       for (let i = 0; i < 15; i++) writeFileAt(path.join(sessionsDir, `${sid(i)}.json`), now - (30 - i) * DAY);
       writeFileAt(path.join(sessionsDir, `${sid(100)}.json`), now - 2 * DAY);
       writeFileAt(path.join(sessionsDir, `${sid(101)}.json`), now - 1 * DAY);
@@ -194,12 +194,12 @@ describe('state-gc pruneState', () => {
 
     it('dry-run 은 solution-cache·state/sessions 를 실제로 지우지 않고 대상만 센다', () => {
       const now = Date.now();
-      writeFileAt(path.join(stateDir, `solution-cache-${sid(1)}.json`), now - 10 * DAY, 'x'.repeat(10));
+      writeFileAt(path.join(stateDir, `solution-cache-${sid(1)}.json`), now - 20 * DAY, 'x'.repeat(10));
       for (let i = 0; i < 12; i++) writeFileAt(path.join(sessionsDir, `${sid(i)}.json`), now - 30 * DAY, 'y'.repeat(5));
 
       const report = pruneState({ stateDir, outcomesDir, now });
       expect(report.dryRun).toBe(true);
-      expect(report.breakdown.stateFiles).toBe(1);
+      expect(report.breakdown.solutionCache).toBe(1);
       expect(report.breakdown.sessionStates).toBe(2);
       expect(report.bytesFreed).toBe(10 + 2 * 5);
       expect(fs.readdirSync(sessionsDir)).toHaveLength(12);
@@ -223,14 +223,35 @@ describe('state-gc pruneState', () => {
       for (let i = 0; i < 12; i++) writeFileAt(path.join(sessionsDir, `${sid(i)}.json`), now - 30 * DAY);
       fs.symlinkSync(path.join(sandbox, 'gone-target'), path.join(sessionsDir, `${sid(900)}.json`));
       fs.symlinkSync(path.join(sandbox, 'gone-target'), path.join(stateDir, `solution-cache-${sid(900)}.json`));
-      writeFileAt(path.join(stateDir, `solution-cache-${sid(1)}.json`), now - 10 * DAY);
+      writeFileAt(path.join(stateDir, `solution-cache-${sid(1)}.json`), now - 20 * DAY);
 
       let report: ReturnType<typeof pruneState> | undefined;
       expect(() => {
         report = pruneState({ stateDir, outcomesDir, now, dryRun: false });
       }).not.toThrow();
       expect(report?.breakdown.sessionStates).toBe(2);
-      expect(report?.breakdown.stateFiles).toBe(1);
+      expect(report?.breakdown.solutionCache).toBe(1);
+    });
+
+    it('7일과 14일 사이의 solution-cache·state/sessions 는 남기고, 기존 prefix 는 여전히 7일로 지운다', () => {
+      const now = Date.now();
+      // 14일 초과 파일이 최신 10개 보호에 걸리지 않도록, 더 새로운 파일 10개(7~14일)를 깐다
+      for (let i = 0; i < 10; i++) writeFileAt(path.join(sessionsDir, `${sid(i)}.json`), now - 12 * DAY);
+      writeFileAt(path.join(sessionsDir, `${sid(50)}.json`), now - 10 * DAY); // 7~14일 → 남김
+      writeFileAt(path.join(sessionsDir, `${sid(51)}.json`), now - 15 * DAY); // 14일 초과, 최신 10개 밖 → 삭제
+      writeFileAt(path.join(stateDir, `solution-cache-${sid(50)}.json`), now - 10 * DAY); // 7~14일 → 남김
+      writeFileAt(path.join(stateDir, `solution-cache-${sid(51)}.json`), now - 15 * DAY); // 14일 초과 → 삭제
+      writeFileAt(path.join(stateDir, `checkpoint-${sid(52)}.json`), now - 10 * DAY); // 기존 prefix: 7일 → 삭제
+
+      const report = pruneState({ stateDir, outcomesDir, now, dryRun: false });
+      expect(report.retentionDays).toBe(7);
+      expect(report.sessionArtifactRetentionDays).toBe(14);
+      expect(fs.existsSync(path.join(sessionsDir, `${sid(50)}.json`))).toBe(true);
+      expect(fs.existsSync(path.join(sessionsDir, `${sid(51)}.json`))).toBe(false);
+      expect(fs.existsSync(path.join(stateDir, `solution-cache-${sid(50)}.json`))).toBe(true);
+      expect(fs.existsSync(path.join(stateDir, `solution-cache-${sid(51)}.json`))).toBe(false);
+      expect(fs.existsSync(path.join(stateDir, `checkpoint-${sid(52)}.json`))).toBe(false);
+      expect(report.breakdown.stateFiles).toBe(1);
     });
   });
 });
