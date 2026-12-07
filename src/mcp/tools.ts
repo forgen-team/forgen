@@ -200,7 +200,7 @@ export function registerTools(server: McpServer): void {
   server.registerTool(
     'compound-stats',
     {
-      description: 'Get overview statistics of accumulated compound knowledge (total count, breakdown by status/type/scope).',
+      description: 'Get overview statistics of accumulated compound knowledge, counted from the files on disk: active/retired/indexed counts, pending-review count, approval rate ((verified+mature)/(active+retired)), and breakdown by status/type/scope.',
       annotations: { readOnlyHint: true },
     },
     async () => {
@@ -209,9 +209,11 @@ export function registerTools(server: McpServer): void {
       });
 
       const lines = [
-        `Total solutions: ${stats.total} active + ${stats.retiredCount} retired`,
-        stats.extractionPrecision !== null
-          ? `Extraction precision: ${stats.extractionPrecision}%`
+        `Total solutions: ${stats.total} active + ${stats.retiredCount} retired (on disk)`,
+        `Indexed for search: ${stats.indexed}`,
+        `Pending review: ${stats.pendingReview}`,
+        stats.approvalRate !== null
+          ? `Approval rate: ${stats.approvalRate}% ((verified+mature) / (active+retired))`
           : '',
         '',
         'By status:',

@@ -5,6 +5,7 @@ import { mutateSolutionFile } from './solution-writer.js';
 
 import { ARCHIVED_DIR, ME_SOLUTIONS, ME_RULES, ME_BEHAVIOR } from '../core/paths.js';
 import { isHabitLog } from './solution-habit.js';
+import { pendingReview } from './solution-review.js';
 import { createSnapshot } from './rule-recovery-cli.js';
 import { classifyBehaviorKind } from '../core/behavior-classifier.js';
 
@@ -104,14 +105,18 @@ export function listSolutions(): void {
   // retired 카운트: scanEntries는 모든 상태를 포함하므로 직접 계산
   const retiredCount = entries.filter(e => e.status === 'retired').length;
   const activeCount = total - retiredCount;
-  const highConfidence = entries.filter(e => e.status === 'verified' || e.status === 'mature').length;
+  // 승인율(approval rate) = (verified + mature) / (활성 + 은퇴). 0.9.8 까지 "Extraction precision" 으로 표기했다 — 정의는 그대로.
+  const approved = entries.filter(e => e.status === 'verified' || e.status === 'mature').length;
   const denominator = total;
-  const precision = denominator > 0 ? Math.round((highConfidence / denominator) * 100) : null;
+  const approvalRate = denominator > 0 ? Math.round((approved / denominator) * 100) : null;
 
   console.log(`\n  Total: ${activeCount} active + ${retiredCount} retired`);
-  if (precision !== null) {
-    console.log(`  Extraction precision: ${precision}%`);
+  if (approvalRate !== null) {
+    console.log(`  승인율 (approval rate): ${approvalRate}%  — (verified+mature) / (active+retired)`);
   }
+  try {
+    console.log(`  승인 대기 (pending review): ${pendingReview().length}  — forgen compound review`);
+  } catch { /* 표시 실패는 무시 */ }
   console.log();
 }
 

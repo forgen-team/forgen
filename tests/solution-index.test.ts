@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { getOrBuildIndex, isIndexStale, resetIndexCache } from '../src/engine/solution-index.js';
+import { getOrBuildIndex, isIndexStale, resetIndexCache, INDEX_CAP } from '../src/engine/solution-index.js';
 import { serializeSolutionV3, DEFAULT_EVIDENCE } from '../src/engine/solution-format.js';
 import type { SolutionV3, SolutionStatus } from '../src/engine/solution-format.js';
 
@@ -312,8 +312,8 @@ describe('PR2c-2: LRU eviction + HARD_CAP', () => {
     }
   });
 
-  it('HARD_CAP 경로: 5000개 초과 디렉터리에서 statSync 사전 정렬', { timeout: 30_000 }, () => {
-    // 6000개 빈 .md 파일 — YAML parse 실패하지만 statSync 경로가 동작하는지
+  it('빈 .md 6000개 디렉터리: 읽지 않고 버려서 hook 예산 안에 끝난다', { timeout: 30_000 }, () => {
+    // 6000개 빈 .md 파일 — 64바이트 미만은 readFile/YAML parse 없이 버린다
     resetIndexCache();
     const bigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'solution-index-bigdir-'));
     try {
@@ -333,5 +333,80 @@ describe('PR2c-2: LRU eviction + HARD_CAP', () => {
     } finally {
       fs.rmSync(bigDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('0.9.9 (1-1): 상한 없이 전체 색인 + mtime 무관 + 증분 파싱', () => {
+  function writeMany(dir: string, n: number, prefix = 'sol'): string[] {
+    const names: string[] = [];
+    for (let i = 0; i < n; i++) {
+      const name = `${prefix}-${String(i).padStart(4, '0')}`;
+      createSolutionFile(dir, name, [`tag-${i}`, 'shared']);
+      names.push(name);
+    }
+    return names;
+  }
+
+  it('501개 이상이면 전부 색인된다 (구 SOFT_CAP=500 잘림 회귀)', () => {
+    const names = writeMany(tmpDir, 620);
+    const index = getOrBuildIndex([{ dir: tmpDir, scope: 'me' }]);
+    expect(index.entries).toHaveLength(620);
+    expect(index.truncated).toEqual({});
+    expect(new Set(index.entries.map(e => e.name))).toEqual(new Set(names));
+  });
+
+  it('mtime 이 바뀌어도 색인 결과(이름·순서)가 같다', () => {
+    writeMany(tmpDir, 520);
+    const first = getOrBuildIndex([{ dir: tmpDir, scope: 'me' }]).entries.map(e => e.name);
+
+    // 증거 갱신처럼 일부 파일의 mtime 만 뒤섞는다 (오래된 파일을 가장 최신으로).
+    const base = Date.now() / 1000;
+    for (let i = 0; i < 520; i += 7) {
+      fs.utimesSync(path.join(tmpDir, `sol-${String(i).padStart(4, '0')}.md`), base, base + 1000 - i);
+    }
+    resetIndexCache();
+    const second = getOrBuildIndex([{ dir: tmpDir, scope: 'me' }]).entries.map(e => e.name);
+    expect(second).toEqual(first);
+  });
+
+  it('증분: 바뀐 파일만 다시 파싱하고 변경 내용은 반영된다', () => {
+    writeMany(tmpDir, 50);
+    const dirs = [{ dir: tmpDir, scope: 'me' as const }];
+    expect(getOrBuildIndex(dirs).parsed).toBe(50);
+
+    // 같은 프로세스: 한 파일 수정 + 한 파일 추가 + 한 파일 삭제
+    createSolutionFile(tmpDir, 'sol-0003', ['changed-tag']);
+    createSolutionFile(tmpDir, 'sol-new', ['fresh']);
+    fs.unlinkSync(path.join(tmpDir, 'sol-0010.md'));
+    // 디렉터리 mtime 이 같은 ms 안에 머물 수 있어 stale 판정을 확실히 한다.
+    const t = Date.now() / 1000 + 5;
+    fs.utimesSync(tmpDir, t, t);
+
+    const idx = getOrBuildIndex(dirs);
+    expect(idx.parsed).toBe(2);
+    expect(idx.entries).toHaveLength(50);
+    expect(idx.entries.find(e => e.name === 'sol-0003')?.tags).toEqual(['changed-tag']);
+    expect(idx.entries.some(e => e.name === 'sol-new')).toBe(true);
+    expect(idx.entries.some(e => e.name === 'sol-0010')).toBe(false);
+  });
+
+  it('새 프로세스(메모리 캐시 없음)도 디스크 파싱 캐시를 재사용한다', () => {
+    writeMany(tmpDir, 40);
+    const dirs = [{ dir: tmpDir, scope: 'me' as const }];
+    expect(getOrBuildIndex(dirs).parsed).toBe(40);
+    resetIndexCache(); // 메모리 캐시만 비움 — 훅의 새 프로세스와 같은 상태
+    const again = getOrBuildIndex(dirs);
+    expect(again.parsed).toBe(0);
+    expect(again.entries).toHaveLength(40);
+  });
+
+  it('상한(INDEX_CAP) 초과 시 상태 우선으로 고르고 잘린 수를 공개한다', { timeout: 120_000 }, () => {
+    // candidate 를 INDEX_CAP 개 + verified 3개 (파일명은 가장 뒤). mtime 순이었다면 무관하게 잘렸다.
+    for (let i = 0; i < INDEX_CAP; i++) createSolutionFile(tmpDir, `c-${String(i).padStart(5, '0')}`, ['t']);
+    for (let i = 0; i < 3; i++) createSolutionFile(tmpDir, `zz-verified-${i}`, ['t'], 'verified');
+    const index = getOrBuildIndex([{ dir: tmpDir, scope: 'me' }]);
+    expect(index.entries).toHaveLength(INDEX_CAP);
+    expect(index.truncated[tmpDir]).toBe(3);
+    expect(index.entries.filter(e => e.status === 'verified')).toHaveLength(3);
   });
 });
