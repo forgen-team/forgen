@@ -19,7 +19,7 @@ import { sanitizeId } from './shared/sanitize-id.js';
 import { isHookEnabled } from './hook-config.js';
 import { approve, approveWithContext, approveWithWarning, failOpenWithTracking } from './shared/hook-response.js';
 import { HANDOFFS_DIR, STATE_DIR } from '../core/paths.js';
-import { recordHookTiming } from './shared/hook-timing.js';
+import { recordHookStart, recordHookTiming } from './shared/hook-timing.js';
 
 export interface Checkpoint {
   sessionId: string;
@@ -148,6 +148,8 @@ export function resolveSessionStartContext(rawInput: string): { sessionId: strin
 
 async function main(): Promise<void> {
   const _hookStart = Date.now();
+  // 시간 초과로 죽으면 finally 의 기록이 남지 않는다 — 시작을 먼저 적어 초과 횟수를 셀 수 있게 한다.
+  recordHookStart('session-recovery', 'SessionStart');
   try {
   // SessionStart 훅은 stdin으로 세션 정보를 받음 (타임아웃 포함)
   const chunks: string[] = [];

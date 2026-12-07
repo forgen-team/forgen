@@ -27,7 +27,7 @@ export function recordHookTiming(hookName: string, durationMs: number, event: st
     fs.mkdirSync(STATE_DIR, { recursive: true });
     // ADR-014 D5 — host 별 발화 구분 (codex-adapter 가 FORGEN_RUNTIME=codex 주입).
     const rt = process.env.FORGEN_RUNTIME === 'codex' ? 'codex' : 'claude';
-    const entry = JSON.stringify({ hook: hookName, ms: durationMs, event, at: Date.now(), rt });
+    const entry = JSON.stringify({ hook: hookName, ms: durationMs, event, at: Date.now(), rt, pid: process.pid });
     fs.appendFileSync(TIMING_LOG, `${entry}\n`);
 
     // Rotate if too large — size-gated (statSync only, skip read/write 대부분의 호출)
@@ -45,6 +45,56 @@ export function recordHookTiming(hookName: string, durationMs: number, event: st
       }
     } catch { /* skip rotation on error */ }
   } catch { /* fail-open */ }
+}
+
+const START_LOG = path.join(STATE_DIR, 'hook-starts.jsonl');
+const START_MAX_BYTES = 2_000_000; // 시작 표식은 ~70바이트 — 넘으면 뒤쪽 절반만 남긴다
+
+/**
+ * 훅 시작 표식. recordHookTiming 은 finally 에서만 기록해 호스트 타임아웃으로 죽은 호출이 남지 않는다.
+ * 시작을 먼저 적어 두면 "시작했는데 끝 기록이 없는 호출" = 시간 초과(또는 강제 종료)를 셀 수 있다.
+ */
+export function recordHookStart(hookName: string, event: string, logPath: string = START_LOG): void {
+  if (process.env.FORGEN_NESTED_RUN === '1') return;
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.appendFileSync(logPath, `${JSON.stringify({ hook: hookName, event, at: Date.now(), pid: process.pid })}\n`);
+    if (fs.statSync(logPath).size > START_MAX_BYTES) {
+      const lines = fs.readFileSync(logPath, 'utf-8').trim().split('\n');
+      const tmp = `${logPath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, `${lines.slice(-Math.floor(lines.length / 2)).join('\n')}\n`);
+      fs.renameSync(tmp, logPath);
+    }
+  } catch { /* fail-open */ }
+}
+
+/**
+ * 시작 표식은 있는데 끝 기록(같은 hook·pid, 시작 뒤 graceMs 안)이 없는 호출 수.
+ * 아직 돌고 있을 수 있는 최근 graceMs 이내 시작은 세지 않는다.
+ */
+export function countUnfinishedHookRuns(
+  hookName: string,
+  opts: { startLog?: string; timingLog?: string; graceMs?: number; nowMs?: number } = {},
+): { started: number; unfinished: number } {
+  const grace = opts.graceMs ?? 60_000;
+  const now = opts.nowMs ?? Date.now();
+  const read = (p: string): Array<{ hook?: string; pid?: number; at?: number }> => {
+    try { return fs.readFileSync(p, 'utf-8').trim().split('\n').map((l) => { try { return JSON.parse(l); } catch { return {}; } }); } catch { return []; }
+  };
+  const ends = new Map<number, number[]>();
+  for (const e of read(opts.timingLog ?? TIMING_LOG)) {
+    if (e.hook !== hookName || typeof e.pid !== 'number' || typeof e.at !== 'number') continue;
+    ends.set(e.pid, [...(ends.get(e.pid) ?? []), e.at]);
+  }
+  let started = 0;
+  let unfinished = 0;
+  for (const s of read(opts.startLog ?? START_LOG)) {
+    if (s.hook !== hookName || typeof s.pid !== 'number' || typeof s.at !== 'number' || s.at > now - grace) continue;
+    started++;
+    const at = s.at;
+    if (!(ends.get(s.pid) ?? []).some((t) => t >= at && t <= at + grace)) unfinished++;
+  }
+  return { started, unfinished };
 }
 
 export interface TimingStats {
