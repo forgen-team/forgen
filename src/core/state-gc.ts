@@ -42,18 +42,44 @@ const SESSION_SCOPED_PREFIXES = [
 
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
+/**
+ * solution-cache-* / state/sessions/*.json 전용 보존 기간 (계획서 §3 1-4: 14일).
+ * 위 SESSION_SCOPED_PREFIXES 의 7일(DEFAULT_RETENTION_MS)과 별개다.
+ * solution-cache 는 loadSessionCache 가 24h 지나면 어차피 만료로 보고, state/sessions 는
+ * 최근 3세션 mismatch 롤링 평가에만 읽히므로 더 길게 둬도 잃는 것이 없다.
+ */
+export const SESSION_ARTIFACT_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+const SOLUTION_CACHE_PREFIX = 'solution-cache-';
+
+/** 세션 상태 파일(state/sessions/<id>.json) 은 보존 기간과 무관하게 최신 N개를 남긴다 (mismatch 롤링 평가·inspect session 용). */
+const SESSION_STATE_KEEP_NEWEST = 10;
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+
 export interface PruneReport {
   scanned: number;
   pruned: number;
   bytesFreed: number;
   retentionDays: number;
+  /** solution-cache-* / state/sessions 에 적용된 보존 일수 */
+  sessionArtifactRetentionDays: number;
   dryRun: boolean;
+  /** 대상별 정리 건수 (state 세션 파일 / outcomes / block-count / 회전 로그 / state/sessions 상태 파일) */
+  breakdown: {
+    stateFiles: number;
+    solutionCache: number;
+    outcomes: number;
+    blockCounters: number;
+    rotatedLogs: number;
+    sessionStates: number;
+  };
   /** First 20 pruned file basenames for user confirmation */
   sample: string[];
 }
 
 export interface PruneOptions {
   retentionMs?: number;
+  /** solution-cache-* / state/sessions 전용 보존 기간. 기본 14일. */
+  sessionArtifactRetentionMs?: number;
   dryRun?: boolean;
   /** Override the state directory. Used by tests. */
   stateDir?: string;
@@ -103,6 +129,85 @@ function pruneDir(
     out.pruned++;
     out.bytes += stat.size;
     if (out.sample.length < 20) out.sample.push(name);
+  }
+  return out;
+}
+
+/**
+ * 최근(cutoff 이내) 갱신된 세션 스코프 파일의 이름에서 세션 UUID 를 모은다.
+ * 진행 중인 세션은 checkpoint-/modified-files-/injection-cache- 등을 계속 갱신하므로
+ * 여기에 id 가 있으면 활성 세션으로 본다.
+ */
+function collectActiveSessionIds(stateDir: string, cutoff: number): Set<string> {
+  const ids = new Set<string>();
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(stateDir);
+  } catch {
+    return ids;
+  }
+  for (const name of entries) {
+    if (!hasSessionPrefix(name) && !name.startsWith(SOLUTION_CACHE_PREFIX)) continue;
+    let mtimeMs: number;
+    try {
+      mtimeMs = fs.statSync(path.join(stateDir, name)).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (mtimeMs < cutoff) continue;
+    for (const m of name.match(UUID_RE) ?? []) ids.add(m);
+  }
+  return ids;
+}
+
+/**
+ * state/sessions/<sessionId>.json (v1 effective state) 정리.
+ * 지우지 않는 것: cutoff 이내 파일, 활성 세션(최근 갱신된 세션 파일에 id 가 보이는 것),
+ * 보존 기간과 무관한 최신 SESSION_STATE_KEEP_NEWEST 개 (장기 미사용 후 복귀해도 롤링 평가가 비지 않게).
+ */
+function pruneSessionStates(
+  stateDir: string,
+  cutoff: number,
+  dryRun: boolean,
+): { scanned: number; pruned: number; bytes: number; sample: string[] } {
+  const out = { scanned: 0, pruned: 0, bytes: 0, sample: [] as string[] };
+  const dir = path.join(stateDir, 'sessions');
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return out;
+  }
+  const files: Array<{ name: string; full: string; mtimeMs: number; size: number }> = [];
+  for (const name of entries) {
+    if (!name.endsWith('.json')) continue;
+    const full = path.join(dir, name);
+    try {
+      const st = fs.statSync(full);
+      if (st.isFile()) files.push({ name, full, mtimeMs: st.mtimeMs, size: st.size });
+    } catch {
+      // 스캔 직후 사라졌거나 끊어진 링크 — 대상에서 제외
+    }
+  }
+  out.scanned = files.length;
+  const keepNewest = new Set(
+    [...files].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, SESSION_STATE_KEEP_NEWEST).map((f) => f.full),
+  );
+  const stale = files.filter((f) => f.mtimeMs < cutoff && !keepNewest.has(f.full));
+  if (stale.length === 0) return out;
+  const active = collectActiveSessionIds(stateDir, cutoff);
+  for (const f of stale) {
+    if (active.has(f.name.slice(0, -'.json'.length))) continue;
+    if (!dryRun) {
+      try {
+        fs.unlinkSync(f.full);
+      } catch {
+        continue;
+      }
+    }
+    out.pruned++;
+    out.bytes += f.size;
+    if (out.sample.length < 20) out.sample.push(`sessions/${f.name}`);
   }
   return out;
 }
@@ -224,8 +329,11 @@ export function pruneState(opts: PruneOptions = {}): PruneReport {
   const outcomesDir = opts.outcomesDir ?? OUTCOMES_DIR;
   const now = opts.now ?? Date.now();
   const cutoff = now - retentionMs;
+  const artifactRetentionMs = opts.sessionArtifactRetentionMs ?? SESSION_ARTIFACT_RETENTION_MS;
+  const artifactCutoff = now - artifactRetentionMs;
 
   const state = pruneDir(stateDir, cutoff, dryRun, hasSessionPrefix);
+  const solutionCache = pruneDir(stateDir, artifactCutoff, dryRun, (n) => n.startsWith(SOLUTION_CACHE_PREFIX));
   // outcomes/*.jsonl: one file per session, session-scoped by design.
   // These compound over time exactly like state session files.
   const outcomes = pruneDir(outcomesDir, cutoff, dryRun, (n) => n.endsWith('.jsonl'));
@@ -236,13 +344,26 @@ export function pruneState(opts: PruneOptions = {}): PruneReport {
 
   const rotatedLogs = pruneRotatedEnforcementLogs({ stateDir, dryRun, now });
 
+  // state/sessions/<id>.json — 세션 시작마다 1개씩 쌓이는 v1 effective state.
+  const sessionStates = pruneSessionStates(stateDir, artifactCutoff, dryRun);
+
+  const parts = [state, solutionCache, outcomes, blockCounters, rotatedLogs, sessionStates];
   return {
-    scanned: state.scanned + outcomes.scanned + blockCounters.scanned + rotatedLogs.scanned,
-    pruned: state.pruned + outcomes.pruned + blockCounters.pruned + rotatedLogs.pruned,
-    bytesFreed: state.bytes + outcomes.bytes + blockCounters.bytes + rotatedLogs.bytes,
+    scanned: parts.reduce((n, p) => n + p.scanned, 0),
+    pruned: parts.reduce((n, p) => n + p.pruned, 0),
+    bytesFreed: parts.reduce((n, p) => n + p.bytes, 0),
     retentionDays: Math.round(retentionMs / (24 * 60 * 60 * 1000)),
+    sessionArtifactRetentionDays: Math.round(artifactRetentionMs / (24 * 60 * 60 * 1000)),
     dryRun,
-    sample: [...state.sample, ...outcomes.sample, ...blockCounters.sample, ...rotatedLogs.sample].slice(0, 20),
+    breakdown: {
+      stateFiles: state.pruned,
+      solutionCache: solutionCache.pruned,
+      outcomes: outcomes.pruned,
+      blockCounters: blockCounters.pruned,
+      rotatedLogs: rotatedLogs.pruned,
+      sessionStates: sessionStates.pruned,
+    },
+    sample: parts.flatMap((p) => p.sample).slice(0, 20),
   };
 }
 
