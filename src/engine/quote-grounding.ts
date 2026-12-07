@@ -13,3 +13,11 @@ export function quoteInSummary(quote: string, summary: string): boolean {
   const q = normalizeForQuote(quote);
   return q.length >= QUOTE_MIN_CHARS && normalizeForQuote(summary).includes(q);
 }
+
+/**
+ * 승인 대기열의 "근거 칸": 저장된 인용이 근거로 쓸 만한 길이인지(추출 때와 같은 정규화·최소 길이).
+ * 추출 입력(요약)은 남아 있지 않으므로 다시 대조하지는 못한다 — 길이·빈칸만 거른다.
+ */
+export function isUsableQuote(quote: string | undefined | null): boolean {
+  return typeof quote === 'string' && normalizeForQuote(quote).length >= QUOTE_MIN_CHARS;
+}

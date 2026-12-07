@@ -169,7 +169,7 @@ describe('D7 검토 대기', () => {
     const dir = path.join(F, 'me', 'solutions');
     fs.mkdirSync(dir, { recursive: true });
     for (const n of ['s1', 's2', 's3']) {
-      fs.writeFileSync(path.join(dir, `${n}.md`), `---\nname: "${n}"\nversion: 1\nstatus: "candidate"\nconfidence: 0.5\ntype: "pattern"\nscope: "me"\ntags: ["a"]\nidentifiers: []\nevidence:\n  injected: 0\n  reflected: 0\n  negative: 0\n  sessions: 0\n  reExtracted: 1\ncreated: "2026-11-01"\nupdated: "2026-11-01"\nsupersedes: null\nextractedBy: "auto"\nevidenceSessions: ["a", "b"]\n---\n\n## Context\nc\n\n## Content\nbody\n`);
+      fs.writeFileSync(path.join(dir, `${n}.md`), `---\nname: "${n}"\nversion: 1\nstatus: "candidate"\nconfidence: 0.5\ntype: "pattern"\nscope: "me"\ntags: ["a"]\nidentifiers: []\nevidence:\n  injected: 0\n  reflected: 0\n  negative: 0\n  sessions: 0\n  reExtracted: 1\ncreated: "2026-11-01"\nupdated: "2026-11-01"\nsupersedes: null\nextractedBy: "auto"\nevidenceSessions: ["a", "b", "c"]\n---\n\n## Context\nc\n\n## Content\nbody\n`);
     }
     const now = Date.parse('2026-11-25T12:00:00Z');
     const msg = takeReviewNotice(now);

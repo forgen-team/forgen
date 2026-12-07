@@ -28,7 +28,7 @@ import {
 } from '../engine/solution-format.js';
 import type { SolutionDirConfig } from '../engine/solution-index.js';
 import { getOrBuildIndex, scanSolutionDirs, defaultSolutionDirs as sharedDefaultSolutionDirs } from '../engine/solution-index.js';
-import { pendingReview } from '../engine/solution-review.js';
+import { buildReviewQueue, reviewSummaryLine } from '../engine/solution-review.js';
 import { calculateRelevance, shouldRejectByR4T3Rules } from '../engine/solution-matcher.js';
 import { mutateSolutionFile } from '../engine/solution-writer.js';
 import { solutionInScope, solutionProjectWeight } from '../engine/solution-scope.js';
@@ -92,8 +92,13 @@ export interface SolutionStats {
    * 0.9.8 까지 "Extraction precision" 으로 표기했고 분모가 색인 상한(500)으로 잘렸다. 정의는 그대로다.
    */
   approvalRate: number | null;
-  /** 승인 대기(서로 다른 세션 2곳 이상에서 재관측된 후보·실험, 부정 근거 0) 수 — 'me' 스코프 디렉터리 기준. */
+  /** 승인 대기열 크기(근거 세션 최소치 이상인 후보·실험, 3분류 합) — 'me' 스코프 디렉터리 기준. */
   pendingReview: number;
+  /** 승인 대기열 3분류 건수와 요약 한 줄. 대표 이름은 분류별 점수순 3개만. */
+  reviewQueue: {
+    recommend: number; judge: number; leave: number; insufficient: number; summary: string;
+    top: { recommend: string[]; judge: string[]; leave: string[] };
+  };
   byStatus: Record<SolutionStatus, number>;
   byType: Record<SolutionType, number>;
   byScope: Record<'me' | 'team' | 'project' | 'universal', number>;
@@ -343,6 +348,7 @@ export function getSolutionStats(options?: { dirs?: SolutionDirConfig[] }): Solu
     retiredCount: 0,
     approvalRate: null,
     pendingReview: 0,
+    reviewQueue: { recommend: 0, judge: 0, leave: 0, insufficient: 0, summary: '', top: { recommend: [], judge: [], leave: [] } },
     byStatus: { experiment: 0, candidate: 0, verified: 0, mature: 0, retired: 0 },
     byType: {
       pattern: 0,
@@ -371,7 +377,18 @@ export function getSolutionStats(options?: { dirs?: SolutionDirConfig[] }): Solu
   }
   for (const { dir, scope } of dirs) {
     if (scope !== 'me' || !fs.existsSync(dir)) continue;
-    try { stats.pendingReview += pendingReview(dir).length; } catch { /* 폴더 문제는 0으로 */ }
+    try {
+      const q = buildReviewQueue(dir);
+      const rq = stats.reviewQueue;
+      rq.recommend += q.recommend.length; rq.judge += q.judge.length; rq.leave += q.leave.length; rq.insufficient += q.insufficient;
+      for (const c of ['recommend', 'judge', 'leave'] as const) rq.top[c].push(...q[c].slice(0, 3).map((e) => e.name));
+    } catch { /* 폴더 문제는 0으로 */ }
+  }
+  {
+    const rq = stats.reviewQueue;
+    stats.pendingReview = rq.recommend + rq.judge + rq.leave;
+    for (const c of ['recommend', 'judge', 'leave'] as const) rq.top[c] = rq.top[c].slice(0, 3);
+    rq.summary = reviewSummaryLine(rq);
   }
 
   const approved = stats.byStatus.verified + stats.byStatus.mature;

@@ -82,7 +82,7 @@ describe.skipIf(!have)('K2 재관측은 기록하되 검증이 아니다', () =>
     expect(list.stdout).not.toContain('manual-lesson');
     const ok = cli(['compound', 'review', '--approve', 'isolated-replay-first', 'manual-lesson']);
     expect(ok.stdout).toContain('isolated-replay-first → verified');
-    expect(ok.stdout).toContain('manual-lesson: 승인 대기 목록에 없음');
+    expect(ok.stdout).toContain('manual-lesson: 승인 대기열에 없음');
     expect(fm('isolated-replay-first').status).toBe('verified');
     expect(fm('manual-lesson').status).toBe('candidate');
   });
@@ -96,10 +96,13 @@ describe.skipIf(!have)('K2 0.8.0 이전 솔루션의 원래 세션', () => {
     expect(fm('legacy-lesson').evidence.reExtracted).toBe(0);
     expect(fm('legacy-lesson').evidenceSessions).toBeUndefined();
   });
-  it('다른 세션이면 원래 세션을 legacy 로 되살려 2곳으로 센다', () => {
+  it('다른 세션이면 원래 세션을 legacy 로 되살려 2곳으로 센다 — 2곳은 대기열 밖(근거 부족)으로 건수만 보인다', () => {
     save('legacy-lesson', BODY, ['--source', 'auto', '--session', 'beef0000-1111']);
     expect(fm('legacy-lesson').evidenceSessions).toEqual(['legacy:abcd1234', 'beef0000-1111']);
-    expect(cli(['compound', 'review']).stdout).toContain('legacy-lesson');
+    const out = cli(['compound', 'review']).stdout;
+    expect(out).not.toContain('legacy-lesson');
+    expect(out).toMatch(/근거 부족\(대기열 밖\) [1-9]/);
+    expect(out).toContain('세션 2곳 1');
   });
 });
 

@@ -5,7 +5,7 @@ import { mutateSolutionFile } from './solution-writer.js';
 
 import { ARCHIVED_DIR, ME_SOLUTIONS, ME_RULES, ME_BEHAVIOR } from '../core/paths.js';
 import { isHabitLog } from './solution-habit.js';
-import { pendingReview } from './solution-review.js';
+import { buildReviewQueue, reviewCounts, reviewSummaryLine } from './solution-review.js';
 import { createSnapshot } from './rule-recovery-cli.js';
 import { classifyBehaviorKind } from '../core/behavior-classifier.js';
 
@@ -115,7 +115,7 @@ export function listSolutions(): void {
     console.log(`  승인율 (approval rate): ${approvalRate}%  — (verified+mature) / (active+retired)`);
   }
   try {
-    console.log(`  승인 대기 (pending review): ${pendingReview().length}  — forgen compound review`);
+    console.log(`  ${reviewSummaryLine(reviewCounts(buildReviewQueue()))}  — forgen compound review`);
   } catch { /* 표시 실패는 무시 */ }
   console.log();
 }
