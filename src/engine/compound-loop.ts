@@ -517,6 +517,21 @@ export async function handleCompound(args: string[]): Promise<void> {
     return;
   }
 
+  // --- evidence command (negative 캐시를 사건 로그 계산값에 맞춤, 기본은 미리보기) ---
+  if (args[0] === 'evidence') {
+    const { reconcileSolutionEvidence } = await import('./evidence-events.js');
+    const apply = args.includes('--apply');
+    const rows = reconcileSolutionEvidence({ apply });
+    console.log(`\n  negative 증거: 저장값과 사건 로그 계산값이 다른 해법 ${rows.length}개 (${apply ? '적용함' : '미리보기'})`);
+    for (const r of rows) {
+      const base = r.baseline !== undefined ? `  [기준선 ${r.baseline} = min(저장값, 주입 ${r.injected})]` : '';
+      console.log(`    ${r.solution} [${r.status}]  ${r.stored} → ${r.computed}${base}`);
+    }
+    if (!apply && rows.length > 0) console.log('  적용하려면: forgen compound evidence --apply');
+    console.log('');
+    return;
+  }
+
   // --- habits command (습관 로그를 솔루션에서 behavior 로 분리) ---
   if (args[0] === 'habits' || args.includes('--habits')) {
     const { migrateHabitLogs } = await import('./compound-cli.js');

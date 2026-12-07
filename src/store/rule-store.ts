@@ -300,19 +300,20 @@ export function markRulesInjected(ruleIds: string[], nowIso: string = new Date()
 }
 
 /**
- * lifecycle-scan --apply 가 signals(위반 로그)에서 재계산한 카운터를 저장한다.
+ * lifecycle-scan --apply 가 signals.ruleCountersFromLog 로 계산한 카운터를 캐시로 저장한다(읽는 쪽은 캐시를 쓰지 않는다).
  * markRulesInjected 와 같이 updated_at 을 건드리지 않는다 — 카운터 동기화가 T4 decay 의
  * "마지막 갱신" 신호를 리셋하면 안 된다. 값이 같으면 쓰지 않고 false 반환.
  */
-export function syncRuleCounters(ruleId: string, counters: { violation_count: number; bypass_count: number; last_violation_at?: string }): boolean {
+export function syncRuleCounters(ruleId: string, counters: { violation_count: number; bypass_count: number; accept_count?: number; last_violation_at?: string }): boolean {
   const rule = loadRule(ruleId);
   if (!rule) return false;
   const lifecycle = initLifecycle(rule);
   const lastViolation = counters.last_violation_at ?? lifecycle.last_violation_at;
-  if (lifecycle.violation_count === counters.violation_count && lifecycle.bypass_count === counters.bypass_count && lifecycle.last_violation_at === lastViolation) return false;
+  const accept = counters.accept_count ?? lifecycle.accept_count;
+  if (lifecycle.violation_count === counters.violation_count && lifecycle.bypass_count === counters.bypass_count && lifecycle.accept_count === accept && lifecycle.last_violation_at === lastViolation) return false;
   const updated: Rule = {
     ...rule,
-    lifecycle: { ...lifecycle, violation_count: counters.violation_count, bypass_count: counters.bypass_count, last_violation_at: lastViolation },
+    lifecycle: { ...lifecycle, violation_count: counters.violation_count, bypass_count: counters.bypass_count, accept_count: accept, last_violation_at: lastViolation },
   };
   atomicWriteJSON(rulePath(rule.rule_id), updated, { pretty: true });
   return true;

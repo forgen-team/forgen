@@ -12,6 +12,7 @@ import { atomicWriteJSON } from './shared/atomic-write.js';
 import { withFileLockSync } from './shared/file-lock.js';
 import { sanitizeId } from './shared/sanitize-id.js';
 import { incrementEvidence } from '../engine/solution-writer.js';
+import { recordSolutionNegative } from '../engine/evidence-events.js';
 import { classifyMatch, shouldAttribute } from '../engine/term-matcher.js';
 import { detectErrorPattern } from './post-tool-use.js';
 import { STATE_DIR } from '../core/paths.js';
@@ -73,10 +74,15 @@ export function checkCompoundNegative(toolName: string, toolResponse: string, se
         Array.isArray(sol.tags) ? sol.tags : [],
       );
       // 'strong' (identifier 매칭) 또는 'multi' (tag ≥2 매칭)만 attribute.
-      // 'weak' (tag 1개)와 'none'은 over-attribution 위험으로 무시.
-      if (!shouldAttribute(classification)) continue;
+      // 'weak' (tag 1개)는 귀속 불확실 — 로그에 ok:null 로 남기되 세지 않는다. 'none' 은 기록하지 않는다.
+      if (!shouldAttribute(classification)) {
+        if (classification.strength === 'weak') recordSolutionNegative(sol.name, sessionId, { uncertain: true });
+        continue;
+      }
 
-      updateNegativeEvidence(sol.name);
+      // 사건 로그(evidence-events.jsonl)가 진실이고 frontmatter 는 캐시다. 같은 세션·해법은 한 번만 센다 —
+      // 이전에는 Bash 실패마다 +1 이라 주입 2회인 해법에 negative 413 이 쌓였다.
+      if (recordSolutionNegative(sol.name, sessionId)) updateNegativeEvidence(sol.name);
     }
   } catch (e) {
     log.debug('compound negative 체크 실패', e);
@@ -113,7 +119,7 @@ export function getCompoundSuccessHint(toolName: string, toolResponse: string, s
 }
 
 /**
- * Update negative evidence counter in solution file.
+ * negative 캐시(frontmatter) +1. 사건 로그에 새로 세어진 사건(recordSolutionNegative → true)일 때만 부른다.
  * PR2b: solution-writer.incrementEvidence로 위임. lock + fresh re-read + atomic write.
  */
 export function updateNegativeEvidence(solutionName: string): void {
