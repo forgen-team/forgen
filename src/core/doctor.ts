@@ -308,6 +308,17 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<number> {
     /* rule-store 로드 실패는 무해 — 스킵 */
   }
   try {
+    const { checkPinnedBlock, latestPinCandidates, loadPins } = await import('./pinned-rules.js');
+    for (const c of checkPinnedBlock()) {
+      if (c.info) info(c.label, c.hint);
+      else check(c.label, c.ok, c.hint);
+    }
+    const cand = await latestPinCandidates(new Set(loadPins().map((p) => p.rule_id)));
+    if (cand?.active.length) {
+      info(`고정 후보 ${cand.active.length}개 (재생 감사에서 같은 룰로 3번 이상 다시 말함)`, `${cand.active.slice(0, 3).map((c) => `${c.rule_id.slice(0, 8)}:${c.count}번`).join(', ')} — 제안만. 고정: forgen rule pin <id>, 목록: forgen rule pins`);
+    }
+  } catch { /* 고정 규칙 검사 실패는 진단을 막지 않는다 */ }
+  try {
     const { missingRegistryPaths } = await import('../store/project-registry.js');
     const missing = missingRegistryPaths();
     if (missing.length) info(`프로젝트 키 등록부에 없는 폴더 ${missing.length}개`, `forgen project list 로 확인 (${missing.slice(0, 3).map((m) => `${m.key}:${m.path}`).join(', ')})`);

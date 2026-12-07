@@ -19,7 +19,7 @@ import { sanitizeId } from './shared/sanitize-id.js';
 import { isHookEnabled } from './hook-config.js';
 import { approve, approveWithContext, approveWithWarning, failOpenWithTracking } from './shared/hook-response.js';
 import { HANDOFFS_DIR, STATE_DIR } from '../core/paths.js';
-import { recordHookTiming } from './shared/hook-timing.js';
+import { recordHookStart, recordHookTiming } from './shared/hook-timing.js';
 
 export interface Checkpoint {
   sessionId: string;
@@ -148,6 +148,8 @@ export function resolveSessionStartContext(rawInput: string): { sessionId: strin
 
 async function main(): Promise<void> {
   const _hookStart = Date.now();
+  // 시간 초과로 죽으면 finally 의 기록이 남지 않는다 — 시작을 먼저 적어 초과 횟수를 셀 수 있게 한다.
+  recordHookStart('session-recovery', 'SessionStart');
   try {
   // SessionStart 훅은 stdin으로 세션 정보를 받음 (타임아웃 포함)
   const chunks: string[] = [];
@@ -202,6 +204,8 @@ async function main(): Promise<void> {
       const { isCodexRuntime, buildRulesContext } = await import('../host/codex-rules-context.js');
       const { reclaimRenderedRuleFiles } = await import('../core/rendered-rules-manifest.js');
       reclaimRenderedRuleFiles(sessionContext.cwd);
+      // 고정 규칙 블록 갱신은 규칙 파일 회수와 같은 이 시점에서만 한다(블록이 이미 있는 파일만, 새로 만들지 않음).
+      try { (await import('../core/pinned-rules.js')).refreshPinnedBlockIfPresent(); } catch (e) { log.debug('고정 규칙 블록 갱신 실패 (fail-open)', e); }
       return await buildRulesContext(sessionContext.cwd, v1RenderedRules, isCodexRuntime() ? 'codex' : 'claude');
     } catch (e) {
       log.debug('rules block 생성 실패 (fail-open)', e);
