@@ -14,6 +14,7 @@ import { STATE_DIR, ME_DIR } from './paths.js';
 import { readJsonlWindow, isRealBlock, isConfirmedBypass, isSyntheticEntry, precisionByRule, readVerdicts } from '../engine/lifecycle/signals.js';
 import { computeFixFeatRatio, formatFixRatio } from './git-stats.js';
 import { pendingReview, reobservedCount } from '../engine/solution-review.js';
+import { defaultSolutionDirs, getOrBuildIndex, INDEX_CAP } from '../engine/solution-index.js';
 import { summarizeLedger } from './correction-ledger.js';
 import { summarizeDecisions } from './decision-ledger.js';
 import { summarizeJudgments } from '../engine/solution-judgment.js';
@@ -441,6 +442,12 @@ export function renderStats(s: StatsSnapshot): string {
     lines.push('  Solutions');
     lines.push(`    Total               ${padNum(sh.total)}    ${statusParts}`);
     lines.push(`    Avg confidence      ${sh.avgConfidence.toFixed(2)}`);
+    // 0.9.9 (1-1): 검색 색인에 실제로 들어간 수와 상한 때문에 빠진 수. 빠진 수가 0이 아니면 숨기지 않는다.
+    try {
+      const idx = getOrBuildIndex(defaultSolutionDirs());
+      const cut = Object.values(idx.truncated).reduce((a, b) => a + b, 0);
+      lines.push(`    Indexed             ${padNum(idx.entries.length)}    — 검색·주입 대상${cut > 0 ? ` (상한 ${INDEX_CAP} 때문에 ${cut}개 빠짐)` : ' (빠진 것 없음)'}`);
+    } catch { /* 표시 실패는 무시 */ }
     lines.push(`    Matched (7d)        ${padNum(Math.round(sh.utilization7d * sh.total))}    — 최근 7일에 한 번이라도 매칭된 솔루션 (전체 ${sh.total})`);
     // 0.8.0 M1: 검증으로 가는 경로가 실제로 움직이는지 — 재관측(다른 세션에서 다시 나옴)과 승인 대기.
     try {

@@ -15,7 +15,6 @@
  */
 
 import * as fs from 'node:fs';
-import * as path from 'node:path';
 import { ME_SOLUTIONS, PACKS_DIR } from '../core/paths.js';
 import { logMatchDecision } from '../engine/match-eval-log.js';
 import { maskBlockedTokens } from '../engine/phrase-blocklist.js';
@@ -25,11 +24,11 @@ import {
   expandQueryBigrams,
   expandQueryKoreanStems,
   extractSolutionTags,
-  parseFrontmatterOnly,
   parseSolutionV3,
 } from '../engine/solution-format.js';
 import type { SolutionDirConfig } from '../engine/solution-index.js';
-import { getOrBuildIndex, defaultSolutionDirs as sharedDefaultSolutionDirs } from '../engine/solution-index.js';
+import { getOrBuildIndex, scanSolutionDirs, defaultSolutionDirs as sharedDefaultSolutionDirs } from '../engine/solution-index.js';
+import { pendingReview } from '../engine/solution-review.js';
 import { calculateRelevance, shouldRejectByR4T3Rules } from '../engine/solution-matcher.js';
 import { mutateSolutionFile } from '../engine/solution-writer.js';
 import { solutionInScope, solutionProjectWeight } from '../engine/solution-scope.js';
@@ -83,9 +82,18 @@ export interface SolutionDetail {
 }
 
 export interface SolutionStats {
+  /** 디스크의 활성(은퇴 아님) 솔루션 수. 색인 상한과 무관하다. */
   total: number;
+  /** 그중 검색 색인에 들어간 수 (습관 로그·상한 초과분은 빠진다). */
+  indexed: number;
   retiredCount: number;
-  extractionPrecision: number | null;
+  /**
+   * 승인율(approval rate) = (verified + mature) / (활성 + 은퇴), 디스크 기준 %.
+   * 0.9.8 까지 "Extraction precision" 으로 표기했고 분모가 색인 상한(500)으로 잘렸다. 정의는 그대로다.
+   */
+  approvalRate: number | null;
+  /** 승인 대기(서로 다른 세션 2곳 이상에서 재관측된 후보·실험, 부정 근거 0) 수 — 'me' 스코프 디렉터리 기준. */
+  pendingReview: number;
   byStatus: Record<SolutionStatus, number>;
   byType: Record<SolutionType, number>;
   byScope: Record<'me' | 'team' | 'project' | 'universal', number>;
@@ -326,34 +334,15 @@ export function readSolution(
 
 // ── 통계 ──
 
-/** 솔루션 통계 (status별, type별, scope별 카운트). */
+/** 솔루션 통계 (status별, type별, scope별 카운트). 색인이 아니라 디스크의 실제 파일을 센다. */
 export function getSolutionStats(options?: { dirs?: SolutionDirConfig[] }): SolutionStats {
   const dirs = options?.dirs ?? defaultSolutionDirs();
-
-  const index = getOrBuildIndex(dirs);
-
-  // retired 카운트: 인덱스에서 제외되므로 디렉토리를 직접 스캔
-  let retiredCount = 0;
-  for (const { dir } of dirs) {
-    if (!fs.existsSync(dir)) continue;
-    try {
-      const files = fs.readdirSync(dir).filter((f) => f.endsWith('.md'));
-      for (const file of files) {
-        try {
-          const content = fs.readFileSync(path.join(dir, file), 'utf-8');
-          const fm = parseFrontmatterOnly(content);
-          if (fm?.status === 'retired') retiredCount++;
-        } catch { /* ignore */ }
-      }
-    } catch { /* ignore */ }
-  }
-
-  // extractionPrecision: verified+mature / (total active + retired)
   const stats: SolutionStats = {
-    total: index.entries.length,
-    retiredCount,
-    extractionPrecision: null,
-    // retired는 인덱스에서 제외되므로 항상 0 (solution-index.ts:73)
+    total: 0,
+    indexed: getOrBuildIndex(dirs).entries.length,
+    retiredCount: 0,
+    approvalRate: null,
+    pendingReview: 0,
     byStatus: { experiment: 0, candidate: 0, verified: 0, mature: 0, retired: 0 },
     byType: {
       pattern: 0,
@@ -366,17 +355,27 @@ export function getSolutionStats(options?: { dirs?: SolutionDirConfig[] }): Solu
     byScope: { me: 0, team: 0, project: 0, universal: 0 },
   };
 
-  for (const entry of index.entries) {
-    if (entry.status in stats.byStatus) stats.byStatus[entry.status]++;
-    if (entry.type in stats.byType) stats.byType[entry.type]++;
-    if (entry.scope in stats.byScope) stats.byScope[entry.scope]++;
+  // 색인과 같은 파일별 파싱 캐시를 쓴다 (바뀐 파일만 다시 읽음). 깨진 frontmatter 는 세지 않는다.
+  for (const { scope, files } of scanSolutionDirs(dirs)) {
+    for (const { record } of files) {
+      if (record.kind === 'malformed' || !record.status) continue;
+      if (record.status in stats.byStatus) stats.byStatus[record.status]++;
+      if (record.kind === 'retired') {
+        stats.retiredCount++;
+        continue;
+      }
+      stats.total++;
+      if (record.type && record.type in stats.byType) stats.byType[record.type]++;
+      if (scope in stats.byScope) stats.byScope[scope]++;
+    }
+  }
+  for (const { dir, scope } of dirs) {
+    if (scope !== 'me' || !fs.existsSync(dir)) continue;
+    try { stats.pendingReview += pendingReview(dir).length; } catch { /* 폴더 문제는 0으로 */ }
   }
 
-  const highConfidence = stats.byStatus.verified + stats.byStatus.mature;
-  const denominator = index.entries.length + retiredCount;
-  if (denominator > 0) {
-    stats.extractionPrecision = Math.round((highConfidence / denominator) * 100);
-  }
-
+  const approved = stats.byStatus.verified + stats.byStatus.mature;
+  const denominator = stats.total + stats.retiredCount;
+  if (denominator > 0) stats.approvalRate = Math.round((approved / denominator) * 100);
   return stats;
 }

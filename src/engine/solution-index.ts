@@ -1,6 +1,7 @@
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { SolutionIndexEntry } from './solution-format.js';
+import type { SolutionFrontmatter, SolutionIndexEntry, SolutionStatus, SolutionType } from './solution-format.js';
 import { parseFrontmatterOnly, isV1Format, migrateV1toV3 } from './solution-format.js';
 import { defaultNormalizer } from './term-normalizer.js';
 import { withFileLockSync } from '../hooks/shared/file-lock.js';
@@ -8,7 +9,7 @@ import { atomicWriteText } from '../hooks/shared/atomic-write.js';
 import { createLogger } from '../core/logger.js';
 import { recordQuarantine, diagnoseFromRawContent } from './solution-quarantine.js';
 import { isHabitLog } from './solution-habit.js';
-import { ME_SOLUTIONS, PACKS_DIR } from '../core/paths.js';
+import { ME_SOLUTIONS, PACKS_DIR, STATE_DIR } from '../core/paths.js';
 
 const log = createLogger('solution-index');
 
@@ -21,6 +22,10 @@ export interface SolutionIndex {
   entries: SolutionIndexEntry[];
   directoryMtimes: Record<string, number>;
   builtAt: number;
+  /** 상한(INDEX_CAP) 때문에 색인에서 빠진 활성 솔루션 수 (디렉터리별, 0이면 키 없음). */
+  truncated: Record<string, number>;
+  /** 이번 빌드에서 새로 읽고 파싱한 파일 수 (나머지는 파싱 캐시 재사용). 증분 색인 진단용. */
+  parsed: number;
 }
 
 /**
@@ -45,15 +50,89 @@ const MAX_CACHE_ENTRIES = 32;
 const cachedIndexes = new Map<string, SolutionIndex>();
 
 /**
- * SOFT_CAP: 디렉터리당 인덱싱되는 entry 수 상한 (parse 후 slice).
- *   100 → 500 상향 (accumulated knowledge base에 100은 너무 낮음).
+ * INDEX_CAP: 디렉터리당 색인하는 활성 솔루션 수 상한 (0.9.9, 1-1).
  *
- * HARD_CAP: 디렉터리당 read+parse하는 파일 수 상한.
- *   SOFT_CAP만으로는 readFileSync + YAML parse가 N번 발생해 hook이 수십 초
- *   블록될 수 있음. HARD_CAP 초과 시 statSync로 cheap mtime 정렬해 상위만 처리.
+ * 0.9.8 까지는 SOFT_CAP=500 을 mtime 최신순으로 잘랐다. 활성 2,149개 중 1,649개가 검색·주입·통계에서
+ * 빠졌고, 증거 갱신(incrementEvidence)이 mtime 을 바꿔 어떤 500개가 들어가는지가 계속 바뀌었다.
+ * 이제는 파일별 파싱 결과를 캐시(아래 FileRecord)해 전부 색인한다. 상한은 비정상적으로 큰 디렉터리에 대한
+ * 안전장치로만 남기고, 넘치면 mtime 이 아니라 상태 → 주입 수 → 재관측 세션 수 → 파일명 순으로 고른다.
+ * 잘린 수는 `SolutionIndex.truncated` 로 공개되고 `forgen status` 에 나온다.
  */
-const SOFT_CAP = 500;
-const HARD_CAP = 5000;
+export const INDEX_CAP = 5000;
+
+/** 디스크 캐시 형식 버전. FileRecord 모양이 바뀌면 올린다. */
+const PARSE_CACHE_VERSION = 1;
+
+type RecordKind = 'ok' | 'retired' | 'habit' | 'malformed';
+
+/** 파일 한 개의 파싱 결과. (m, c, s, i) 가 그대로면 다시 읽지 않는다. */
+interface FileRecord {
+  m: number;
+  c: number;
+  s: number;
+  i: number;
+  kind: RecordKind;
+  name?: string;
+  status?: SolutionStatus;
+  confidence?: number;
+  type?: SolutionType;
+  tags?: string[];
+  projects?: string[];
+  identifiers?: string[];
+  /** evidence.injected — 상한 선택 순서용. */
+  inj?: number;
+  /** 서로 다른 evidenceSessions 수 — 상한 선택 순서용. */
+  reobs?: number;
+}
+
+interface DirCache {
+  files: Map<string, FileRecord>;
+  /** 디스크 캐시와 달라졌는지. */
+  dirty: boolean;
+  /** 디스크 캐시를 이미 읽어 왔는지 (프로세스당 1회). */
+  loaded: boolean;
+}
+
+/** 프로세스 안에서 디렉터리별 파싱 결과. 서명이 다른 색인끼리도 공유한다. */
+const dirCaches = new Map<string, DirCache>();
+/** 정규화 태그는 저장하지 않고 레코드 객체마다 한 번만 계산한다. */
+const normalizedTagMemo = new WeakMap<FileRecord, string[]>();
+
+function parseCachePath(dir: string): string {
+  const key = crypto.createHash('sha256').update(path.resolve(dir)).digest('hex').slice(0, 16);
+  return path.join(STATE_DIR, 'solution-index', `${key}.json`);
+}
+
+function loadDirCache(dir: string): DirCache {
+  let dc = dirCaches.get(dir);
+  if (!dc) {
+    dc = { files: new Map(), dirty: false, loaded: false };
+    dirCaches.set(dir, dc);
+  }
+  if (dc.loaded) return dc;
+  dc.loaded = true;
+  try {
+    const raw = JSON.parse(fs.readFileSync(parseCachePath(dir), 'utf-8')) as { v?: number; dir?: string; files?: Record<string, FileRecord> };
+    if (raw.v === PARSE_CACHE_VERSION && raw.dir === path.resolve(dir) && raw.files && typeof raw.files === 'object') {
+      for (const [file, rec] of Object.entries(raw.files)) {
+        if (!dc.files.has(file) && rec && typeof rec.m === 'number') dc.files.set(file, rec);
+      }
+    }
+  } catch { /* 캐시 없음·깨짐 → 전부 새로 파싱 */ }
+  return dc;
+}
+
+function saveDirCache(dir: string, dc: DirCache): void {
+  if (!dc.dirty) return;
+  try {
+    const files: Record<string, FileRecord> = {};
+    for (const [file, rec] of dc.files) files[file] = rec;
+    atomicWriteText(parseCachePath(dir), JSON.stringify({ v: PARSE_CACHE_VERSION, dir: path.resolve(dir), files }));
+    dc.dirty = false;
+  } catch (e) {
+    log.debug(`parse cache write failed for ${dir}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
 
 /**
  * Build an escape-safe, order-preserving signature for a dirs set.
@@ -76,202 +155,227 @@ export function isIndexStale(index: SolutionIndex): boolean {
   return false;
 }
 
+/** 파일 내용을 읽어 FileRecord 를 만든다. 읽기 실패는 throw (캐시하지 않는다). */
+function parseFile(filePath: string, st: fs.Stats): FileRecord {
+  const key = { m: st.mtimeMs, c: st.ctimeMs, s: st.size, i: st.ino };
+  let content = fs.readFileSync(filePath, 'utf-8');
+
+  if (!content.trimStart().startsWith('---') && isV1Format(content)) {
+    // PR2b: V1→V3 migration도 lock으로 보호. 동시 hook이 같은 V1 파일을
+    // 마이그레이션하면 last-writer-wins로 손상될 수 있다. parseSolutionV3를
+    // 못 쓰는 케이스라 mutateSolutionFile API 대신 명시적 lock + atomic write.
+    try {
+      withFileLockSync(filePath, () => {
+        const fresh = fs.readFileSync(filePath, 'utf-8');
+        if (fresh.trimStart().startsWith('---')) return; // 다른 mutator가 이미 마이그레이션
+        if (!isV1Format(fresh)) return;
+        const migrated = migrateV1toV3(fresh, filePath);
+        atomicWriteText(filePath, migrated);
+        content = migrated;
+      });
+    } catch { /* lock 실패는 non-fatal */ }
+    // 마이그레이션으로 파일이 바뀌었으면 새 stat 으로 기록해야 다음 빌드에서 재파싱하지 않는다.
+    try {
+      const after = fs.lstatSync(filePath);
+      Object.assign(key, { m: after.mtimeMs, c: after.ctimeMs, s: after.size, i: after.ino });
+    } catch { /* ignore */ }
+  }
+
+  const fm = parseFrontmatterOnly(content);
+  if (!fm) {
+    // Slow-path diagnosis: re-parse YAML to produce actionable errors,
+    // then persist to ~/.forgen/state/solution-quarantine.jsonl so the
+    // file is visible to `forgen doctor` instead of silently dead.
+    // 파싱 결과가 캐시되므로 같은 파일은 내용이 바뀔 때만 다시 기록된다.
+    try {
+      recordQuarantine(filePath, diagnoseFromRawContent(content));
+    } catch { /* ignore */ }
+    log.debug(`dropped (malformed frontmatter): ${filePath}`);
+    return { ...key, kind: 'malformed' };
+  }
+  return { ...key, kind: classify(fm, content), ...recordFields(fm) };
+}
+
+function classify(fm: SolutionFrontmatter, content: string): RecordKind {
+  if (fm.status === 'retired') return 'retired';
+  // 습관 로그(`works-with-typescript` 류)는 솔루션이 아니라 behavior 다 — 매처·검색 대상에서 뺀다.
+  if (isHabitLog(fm.name, content)) return 'habit';
+  return 'ok';
+}
+
+function recordFields(fm: SolutionFrontmatter): Partial<FileRecord> {
+  const projects = Array.isArray(fm.projects) && fm.projects.length
+    ? fm.projects.filter((x): x is string => typeof x === 'string').map((x) => x.toLowerCase())
+    : undefined;
+  return {
+    name: fm.name,
+    status: fm.status,
+    confidence: fm.confidence,
+    type: fm.type,
+    tags: fm.tags,
+    ...(projects?.length ? { projects } : {}),
+    identifiers: fm.identifiers,
+    inj: fm.evidence?.injected ?? 0,
+    reobs: new Set(fm.evidenceSessions ?? []).size,
+  };
+}
+
+/** 디렉터리 한 곳의 스캔 결과 (파일명 오름차순 — mtime 과 무관하게 결정적). */
+export interface ScannedFile {
+  file: string;
+  filePath: string;
+  record: Readonly<FileRecord>;
+}
+
+interface DirScan {
+  files: ScannedFile[];
+  counters: { malformed: number; ioError: number; symlink: number; scanned: number; parsed: number };
+}
+
+/**
+ * 디렉터리의 .md 파일을 모두 훑어 파일별 FileRecord 를 돌려준다. 바뀐 파일만 다시 읽고 파싱한다.
+ * 은퇴·습관 로그도 포함한다(통계가 같은 결과를 쓴다). 심볼릭 링크와 읽기 실패는 빠진다.
+ */
+function scanDir(dir: string): DirScan | null {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter(f => f.endsWith('.md')).sort();
+  } catch {
+    return null;
+  }
+  const dc = loadDirCache(dir);
+  const counters = { malformed: 0, ioError: 0, symlink: 0, scanned: names.length, parsed: 0 };
+  const files: ScannedFile[] = [];
+  const seen = new Set<string>();
+
+  for (const file of names) {
+    const filePath = path.join(dir, file);
+    try {
+      // Security: symlink을 통한 임의 파일 읽기 방지 (모든 형식 공통)
+      const st = fs.lstatSync(filePath);
+      if (st.isSymbolicLink()) {
+        counters.symlink++;
+        continue;
+      }
+      seen.add(file);
+      // A1 performance fix (2026-04-09): 64바이트 미만은 유효한 frontmatter 를 담을 수 없다.
+      // 빈 파일 6000개가 hook 예산 3초를 YAML parse 로 다 쓰던 경로 — 읽지 않고 버린다.
+      if (st.size < 64) {
+        counters.malformed++;
+        log.debug(`dropped (file too small: ${st.size} bytes): ${filePath}`);
+        continue;
+      }
+      let record = dc.files.get(file);
+      if (!record || record.m !== st.mtimeMs || record.c !== st.ctimeMs || record.s !== st.size || record.i !== st.ino) {
+        record = parseFile(filePath, st);
+        counters.parsed++;
+        dc.files.set(file, record);
+        dc.dirty = true;
+      }
+      if (record.kind === 'malformed') counters.malformed++;
+      files.push({ file, filePath, record });
+    } catch (e) {
+      counters.ioError++;
+      log.debug(`dropped (i/o or parse error) ${file}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  for (const file of dc.files.keys()) {
+    if (!seen.has(file)) {
+      dc.files.delete(file);
+      dc.dirty = true;
+    }
+  }
+  saveDirCache(dir, dc);
+  return { files, counters };
+}
+
+/** 디렉터리별 스캔 결과 — 통계(getSolutionStats)가 색인과 같은 파싱 결과로 디스크 개수를 센다. */
+export function scanSolutionDirs(dirs: SolutionDirConfig[]): Array<SolutionDirConfig & { files: ScannedFile[] }> {
+  const out: Array<SolutionDirConfig & { files: ScannedFile[] }> = [];
+  for (const d of dirs) {
+    const scan = scanDir(d.dir);
+    if (scan) out.push({ ...d, files: scan.files });
+  }
+  return out;
+}
+
+const STATUS_RANK: Record<string, number> = { mature: 0, verified: 1, candidate: 2, experiment: 3 };
+
+/** 상한 선택 순서: 상태 → 주입 수 → 재관측 세션 수 → 파일명. mtime 은 쓰지 않는다. */
+function capOrder(a: ScannedFile, b: ScannedFile): number {
+  const ra = STATUS_RANK[a.record.status ?? ''] ?? 9;
+  const rb = STATUS_RANK[b.record.status ?? ''] ?? 9;
+  return ra - rb
+    || (b.record.inj ?? 0) - (a.record.inj ?? 0)
+    || (b.record.reobs ?? 0) - (a.record.reobs ?? 0)
+    || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
+}
+
+function toEntry(f: ScannedFile, scope: SolutionDirConfig['scope']): SolutionIndexEntry {
+  const r = f.record;
+  let normalizedTags = normalizedTagMemo.get(r);
+  if (!normalizedTags) {
+    // T2: pre-expand via the shared term normalizer. 레코드당 한 번 (저장하지 않음 — 사전이 바뀌어도 안전).
+    normalizedTags = defaultNormalizer.normalizeTerms(r.tags ?? []);
+    normalizedTagMemo.set(r, normalizedTags);
+  }
+  return {
+    name: r.name as string,
+    status: r.status as SolutionStatus,
+    confidence: r.confidence as number,
+    type: r.type as SolutionType,
+    scope,
+    tags: r.tags ?? [],
+    ...(r.projects?.length ? { projects: r.projects } : {}),
+    normalizedTags,
+    identifiers: r.identifiers ?? [],
+    filePath: f.filePath,
+  };
+}
+
+function logDrops(dir: string, scan: DirScan, retired: number, habit: number): void {
+  // 요약 로그: 구조적 문제(>10% 또는 10개 이상)일 때만 warn, 나머지는 debug. retired 는 기대 동작이라 항상 debug.
+  const { malformed, ioError, symlink, scanned } = scan.counters;
+  const totalBad = malformed + ioError + symlink;
+  const badRatio = scanned > 0 ? totalBad / scanned : 0;
+  const msg = `${dir}: ${malformed} malformed, ${ioError} i/o errors, ${symlink} symlinks skipped (${totalBad}/${scanned} files)`;
+  if (totalBad >= 10 || (totalBad > 0 && badRatio >= 0.1)) log.warn(msg);
+  else if (totalBad > 0) log.debug(msg);
+  if (habit > 0) log.debug(`${dir}: ${habit} habit-log entries excluded from matching (move with \`forgen compound habits --apply\`)`);
+  if (retired > 0) log.debug(`${dir}: ${retired} retired solutions filtered (expected)`);
+}
+
 function buildIndex(dirs: SolutionDirConfig[]): SolutionIndex {
   const entries: SolutionIndexEntry[] = [];
   const directoryMtimes: Record<string, number> = {};
+  const truncated: Record<string, number> = {};
+  let parsed = 0;
 
-  for (const dirConfig of dirs) {
-    const { dir } = dirConfig;
-
-    let dirStat: fs.Stats;
+  for (const { dir, scope } of dirs) {
     try {
-      dirStat = fs.statSync(dir);
+      directoryMtimes[dir] = fs.statSync(dir).mtimeMs;
     } catch {
       continue; // skip non-existent dirs
     }
+    const scan = scanDir(dir);
+    if (!scan) continue;
+    parsed += scan.counters.parsed;
 
-    directoryMtimes[dir] = dirStat.mtimeMs;
+    let active = scan.files.filter(f => f.record.kind === 'ok');
+    const retired = scan.files.filter(f => f.record.kind === 'retired').length;
+    const habit = scan.files.filter(f => f.record.kind === 'habit').length;
+    logDrops(dir, scan, retired, habit);
 
-    let files: string[];
-    try {
-      files = fs.readdirSync(dir).filter(f => f.endsWith('.md'));
-    } catch {
-      continue;
+    if (active.length > INDEX_CAP) {
+      truncated[dir] = active.length - INDEX_CAP;
+      log.warn(`${dir} has ${active.length} solutions; indexing ${INDEX_CAP} (by status, injections, re-observations). ${truncated[dir]} not indexed.`);
+      const keep = new Set([...active].sort(capOrder).slice(0, INDEX_CAP));
+      active = active.filter(f => keep.has(f)); // 파일명 순서 유지
     }
-
-    // HARD_CAP: read+parse 비용 상한. 초과 시 cheap statSync 정렬로 상위만 처리.
-    if (files.length > HARD_CAP) {
-      console.warn(`[forgen] Warning: ${dir} contains ${files.length} files; pre-filtering to the ${HARD_CAP} most recent before parsing.`);
-      const stats: { f: string; m: number }[] = [];
-      for (const f of files) {
-        try {
-          const m = fs.statSync(path.join(dir, f)).mtimeMs;
-          stats.push({ f, m });
-        } catch {
-          // skip unreadable
-        }
-      }
-      stats.sort((a, b) => b.m - a.m);
-      files = stats.slice(0, HARD_CAP).map(s => s.f);
-    }
-
-    const fileEntries: { entry: SolutionIndexEntry; mtime: number }[] = [];
-
-    // C2: diagnostic counters for solutions dropped during index build.
-    // Pre-C2 these were silent `continue` statements — users had no way
-    // to know a file existed on disk but was missing from the index
-    // (observed cause: auto-compound writing frontmatter with the wrong
-    // evidence schema, which made the whole file disappear from searches
-    // without any user-visible feedback). Logging them at debug level
-    // makes `forgen doctor` / log inspection surface the gap while
-    // keeping the normal output quiet.
-    let droppedMalformed = 0;
-    let droppedRetired = 0;
-    let droppedIoError = 0;
-    let droppedSymlink = 0;
-    let droppedHabit = 0;
-
-    for (const file of files) {
-      try {
-        const filePath = path.join(dir, file);
-
-        // Security: symlink을 통한 임의 파일 읽기 방지 (모든 형식 공통)
-        const lst = fs.lstatSync(filePath);
-        if (lst.isSymbolicLink()) {
-          droppedSymlink++;
-          continue;
-        }
-
-        // A1 performance fix (2026-04-09): short-circuit tiny files
-        // before doing YAML parse on the hot path. A valid v3 solution
-        // needs at minimum a `---` fence + `name:` + `version:` +
-        // `status:` + `confidence:` + `type:` + `scope:` + `tags:` +
-        // `identifiers:` + `evidence:` block + closing `---` + a body,
-        // which is ~200 bytes at absolute minimum. Files smaller than
-        // 64 bytes cannot possibly contain valid frontmatter, so we
-        // skip the readFileSync + YAML parse on them. Observed in
-        // production: a test that planted 6000 empty .md files was
-        // spending the entire 3s hook budget parsing YAML on files
-        // that were 0 bytes. The optimization cuts that path from
-        // ~7s to ~100ms.
-        if (lst.size < 64) {
-          droppedMalformed++;
-          log.debug(`dropped (file too small: ${lst.size} bytes): ${filePath}`);
-          continue;
-        }
-
-        let content = fs.readFileSync(filePath, 'utf-8');
-        const fileMtime = lst.mtimeMs;
-
-        if (!content.trimStart().startsWith('---') && isV1Format(content)) {
-          // PR2b: V1→V3 migration도 lock으로 보호. 동시 hook이 같은 V1 파일을
-          // 마이그레이션하면 last-writer-wins로 손상될 수 있다. parseSolutionV3를
-          // 못 쓰는 케이스라 mutateSolutionFile API 대신 명시적 lock + atomic write.
-          try {
-            withFileLockSync(filePath, () => {
-              const fresh = fs.readFileSync(filePath, 'utf-8');
-              if (fresh.trimStart().startsWith('---')) return; // 다른 mutator가 이미 마이그레이션
-              if (!isV1Format(fresh)) return;
-              const migrated = migrateV1toV3(fresh, filePath);
-              atomicWriteText(filePath, migrated);
-              content = migrated;
-            });
-          } catch { /* lock 실패는 non-fatal */ }
-        }
-
-        const fm = parseFrontmatterOnly(content);
-        if (!fm) {
-          droppedMalformed++;
-          // Slow-path diagnosis: re-parse YAML to produce actionable errors,
-          // then persist to ~/.forgen/state/solution-quarantine.jsonl so the
-          // file is visible to `forgen doctor` instead of silently dead.
-          // Best-effort: quarantine writes must never throw.
-          try {
-            const errors = diagnoseFromRawContent(content);
-            recordQuarantine(filePath, errors);
-          } catch { /* ignore */ }
-          log.debug(`dropped (malformed frontmatter): ${filePath}`);
-          continue;
-        }
-        if (fm.status === 'retired') {
-          droppedRetired++;
-          continue;
-        }
-        // 습관 로그(`works-with-typescript` 류)는 솔루션이 아니라 behavior 다 — 매처·검색 대상에서 뺀다.
-        if (isHabitLog(fm.name, content)) {
-          droppedHabit++;
-          continue;
-        }
-
-        fileEntries.push({
-          entry: {
-            name: fm.name,
-            status: fm.status,
-            confidence: fm.confidence,
-            type: fm.type,
-            scope: dirConfig.scope,
-            tags: fm.tags,
-            ...(Array.isArray(fm.projects) && fm.projects.length ? { projects: fm.projects.filter((x): x is string => typeof x === 'string').map((x) => x.toLowerCase()) } : {}),
-            // T2: pre-expand via the shared term normalizer. Once per solution
-            // per index build, not once per solution per query. Safe to
-            // recompute on rebuild (cheap: O(N_tags) Map lookups).
-            normalizedTags: defaultNormalizer.normalizeTerms(fm.tags),
-            identifiers: fm.identifiers,
-            filePath,
-          },
-          mtime: fileMtime,
-        });
-      } catch (e) {
-        droppedIoError++;
-        log.debug(`dropped (i/o or parse error) ${file}: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    }
-
-    // Summary log for silently dropped files.
-    //
-    // Design: the index is rebuilt on every hook invocation when the
-    // directory mtime is stale, so a warn-on-every-drop policy would
-    // spam stderr on every matching prompt. Instead:
-    //   - debug-level always: the per-file log calls above already
-    //     capture each drop path for log inspection / `forgen doctor`
-    //   - warn-level only when the drop rate is materially high
-    //     (>10% of files OR >10 files in absolute terms), which
-    //     indicates a structural problem — e.g. auto-compound writing
-    //     malformed frontmatter in bulk, not a single one-off file
-    //   - retired drops are always debug (expected filter semantics)
-    //
-    // Pre-H-1 (first pass of C2): every non-zero drop warn'd and
-    // leaked into test stderr. H-1 downgrades to debug for small counts.
-    const totalBad = droppedMalformed + droppedIoError + droppedSymlink;
-    const totalScanned = files.length;
-    const badRatio = totalScanned > 0 ? totalBad / totalScanned : 0;
-    if (totalBad >= 10 || (totalBad > 0 && badRatio >= 0.1)) {
-      log.warn(
-        `${dir}: ${droppedMalformed} malformed, ${droppedIoError} i/o errors, ${droppedSymlink} symlinks skipped (${totalBad}/${totalScanned} files)`,
-      );
-    } else if (totalBad > 0) {
-      log.debug(
-        `${dir}: ${droppedMalformed} malformed, ${droppedIoError} i/o errors, ${droppedSymlink} symlinks skipped (${totalBad}/${totalScanned} files)`,
-      );
-    }
-    if (droppedHabit > 0) {
-      log.debug(`${dir}: ${droppedHabit} habit-log entries excluded from matching (move with \`forgen compound habits --apply\`)`);
-    }
-    if (droppedRetired > 0) {
-      log.debug(`${dir}: ${droppedRetired} retired solutions filtered (expected)`);
-    }
-
-    fileEntries.sort((a, b) => b.mtime - a.mtime);
-    if (fileEntries.length > SOFT_CAP) {
-      console.warn(`[forgen] Warning: ${dir} has ${fileEntries.length} solutions, only the ${SOFT_CAP} most recent are indexed.`);
-    }
-    const limited = fileEntries.slice(0, SOFT_CAP);
-    for (const { entry } of limited) {
-      entries.push(entry);
-    }
+    for (const f of active) entries.push(toEntry(f, scope));
   }
 
-  return { entries, directoryMtimes, builtAt: Date.now() };
+  return { entries, directoryMtimes, builtAt: Date.now(), truncated, parsed };
 }
 
 export function getOrBuildIndex(dirs: SolutionDirConfig[]): SolutionIndex {
@@ -298,8 +402,10 @@ export function getOrBuildIndex(dirs: SolutionDirConfig[]): SolutionIndex {
   return fresh;
 }
 
+/** 메모리 캐시(색인 + 파일별 파싱 결과)를 비운다. 디스크 캐시는 stat 으로 검증되므로 그대로 둔다. */
 export function resetIndexCache(): void {
   cachedIndexes.clear();
+  dirCaches.clear();
 }
 
 
